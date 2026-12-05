@@ -19,6 +19,7 @@ import torch
 
 from .. import improve_lora, native, round21_lora_fit as fit
 from ..data import digest, read, write
+from ..device import rss_bytes as _rss_bytes
 from ..preparation import identity
 from .cache import FullSequenceCache, build_or_load_cache, encode_batch_dual
 from .decisions import (
@@ -66,35 +67,6 @@ COMMON_EXPOSURE_STEP = 1250
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat()
-
-
-def _rss_bytes() -> int | None:
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("cb", wintypes.DWORD),
-                ("PageFaultCount", wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
-
-        pmc = PROCESS_MEMORY_COUNTERS()
-        pmc.cb = ctypes.sizeof(pmc)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-            return int(pmc.WorkingSetSize)
-    except Exception:
-        return None
-    return None
 
 
 def _append_jsonl(path: Path, obj: dict[str, Any]) -> None:

@@ -48,7 +48,7 @@ kev2048 train --preset stock --base assets/qwen-base --checkpoint assets/officia
 
 The smoke uses 8 train and 8 dev boards, runs both optimization epochs, checks that pointer parameters moved, reloads the final checkpoint using official Kev, and writes legal probabilities/results. The play command invokes that actual checkpoint once per board, writes each move and its spawned tile, then writes final score, max tile, and terminal/cap. The Linux CPU release smoke completed both epochs and matched all eight official reload argmaxes (max probability error about 2.3e-6). Smoke has no gameplay or quality gate. A complete stock run fits 512 train and screens 128 disjoint dev boards; runtime depends on available compute. Change the new output directory name for each run; existing output paths are refused rather than overwritten.
 
-For CUDA, append `--device cuda` to `train` and `play` commands. Development scoring, cache, training, and inference retain FP32 and ordered native legal argmax. Published numbers are CPU only.
+For CUDA, append `--device cuda` to `train` and `play` commands. For Apple Silicon (macOS M-series), append `--device mps` (and optionally `--backend mlx` or `--backend auto` on `play` when `mlx-lm` is installed; `mlx` uses Metal `bf16`, whereas `--backend torch` keeps FP32). Development scoring, cache, training, and inference retain FP32 and ordered native legal argmax. Published numbers are CPU only.
 
 The historical 512-board experiment started from an earlier privately generated V2 pointer, not directly from the official released pointer. This repo does not contain the historical checkpoint. If you have a separately authorized local copy of its checkpoint directory, run the same exact recipe with its path and a strict SHA check:
 
@@ -86,6 +86,42 @@ Use AC power and the same laptop power profile. After smoke passes, use `--prese
 Read `runs/bench-smoke/benchmark.json` for the median, per-run elapsed time, and speed ratio. The total includes imports, model loading, training, dev evaluation, checkpoint save and official reload. Each training result also times initial model load, feature encoding with the parity check, head optimization, checkpoint save, dev evaluation, and reload separately. CUDA is synchronized at phase boundaries so queued work is included in the phase that launched it. Use the stock result when judging training throughput; the tiny smoke run is more sensitive to startup. If CUDA fails or the inputs do not match, the script records the failing log and reports no speed ratio. It never silently changes precision or retries on CPU.
 
 The [Windows CUDA run log](experiments/windows-cuda-2026-11-22.md) records measured smoke and stock timings on an RTX 3080 Laptop GPU, plus the paired gameplay and feature cache experiments.
+
+## Apple Silicon (macOS M-series)
+
+On Apple Silicon Macs (M1/M2/M3/M4/M5), install Python 3.12 or 3.13, install the standard macOS PyTorch wheel (which includes MPS support), then install `requirements-native.txt` and pinned `kev`:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip
+python -m pip install -e .
+python -m pip install torch
+python -m pip install -r requirements-native.txt
+python -m pip install --no-deps "git+https://github.com/jaredpalmer/kev.git@65b1e763943ace53fd3a4aae00d8d08dbd849772"
+python -c "import torch, kev; print(torch.__version__, 'mps_available:', torch.backends.mps.is_available())"
+```
+
+Optional: for faster Metal (`bf16`) inference in `kev2048 play` and workbench instant play (since PyTorch MPS falls back to reference code for Qwen3.5 Gated DeltaNet layers), install `mlx-lm`:
+
+```sh
+python -m pip install mlx-lm
+```
+
+Verify MPS smoke training, CPU vs MPS benchmark, and fast vs FP32 inference:
+
+```sh
+kev2048 fetch-assets --out assets
+kev2048 train --preset smoke --device mps --base assets/qwen-base --checkpoint assets/official-kev --out runs/smoke-mps
+kev2048 play --device mps --backend torch --base assets/qwen-base --checkpoint runs/smoke-mps/checkpoint --seed 202618 --cap 5 --out runs/smoke-mps-game-fp32
+kev2048 play --device mps --backend mlx --base assets/qwen-base --checkpoint runs/smoke-mps/checkpoint --seed 202618 --cap 5 --out runs/smoke-mps-game-mlx
+python tools/bench_training.py --preset smoke --accelerator mps --threads 2 --repeats 2 --out runs/bench-smoke-mps
+```
+
+Notes for Apple Silicon:
+- PyTorch MPS enables `torch.use_deterministic_algorithms(True, warn_only=True)` and records `deterministic_warn_only: true` plus `mps` metadata in the feature-cache key so MPS caches stay isolated from CPU/CUDA.
+- Formal CUDA FP32 experiment baselines must never be mixed with MPS or MLX (`bf16`) runs.
+- Unmerged multi-LoRA switching in `workbench/play_models.py` runs on `--device mps` via PyTorch (`--backend torch`).
 
 ## Protocol and limits
 

@@ -49,19 +49,18 @@ def digest(p):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 def native_loader(args):
-    from kev2048_release import native
+    from kev2048_release import device as device_mod, native
     native.configure(args)
-    tok, model, _ = native.local_model(args.base, args.checkpoint, args.device)
+    backend = getattr(args, 'backend', 'torch')
+    tok, model, _ = native.local_model(args.base, args.checkpoint, args.device, backend=backend)
     torch = native.torch
     def decide(board, opts):
         with torch.inference_mode():
-            if args.device == 'cuda':
-                torch.cuda.synchronize()
+            device_mod.sync(args.device)
             start = time.perf_counter()
             (p,) = model.probs(native.record(tok, model, dict(board=board, valid_moves=opts)))
             vals = p.detach().cpu().tolist()
-            if args.device == 'cuda':
-                torch.cuda.synchronize()
+            device_mod.sync(args.device)
             return dict(zip(opts, vals, strict=True)), (time.perf_counter()-start)*1000
     return decide
 
@@ -263,7 +262,7 @@ def safe_metrics(item):
         if type(v) is int and 0<=v<2**53:
             out[k]=v
     for k in ('train_loss','dev_loss','best_dev_teacher_loss','boards_per_second','wall_speedup_cpu_over_cuda',
-              'process_speedup','process_seconds_saved','process_percent_saved'):
+              'wall_speedup_cpu_over_mps','process_speedup','process_seconds_saved','process_percent_saved'):
         if measured(item.get(k)) and item[k]>=0:
             out[k]=item[k]
     optimizer_step, steps = item.get('optimizer_step'), item.get('steps')
@@ -1301,7 +1300,9 @@ def main():
     parser.add_argument('--open-browser', action='store_true', help='Open the workbench in the default browser')
     parser.add_argument('--base', type=Path, default=ROOT/'assets'/'qwen-base')
     parser.add_argument('--checkpoint', type=Path, default=ROOT/'assets'/'official-kev')
-    parser.add_argument('--device', choices=('cpu','cuda'), default='cpu')
+    parser.add_argument('--device', choices=('cpu','cuda','mps'), default='cpu')
+    parser.add_argument('--backend', choices=('torch','mlx','auto'), default='torch',
+                        help='Inference backend (torch=FP32 exact; mlx/auto=Metal bf16 on Apple Silicon when mlx-lm is installed)')
     parser.add_argument('--threads', type=int, choices=(1,2,4), default=2)
     parser.add_argument('--out', type=Path, default=ROOT/'runs'/'live')
     parser.add_argument('--play-out', type=Path, default=ROOT/'runs'/'instant-play',

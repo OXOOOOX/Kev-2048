@@ -1,13 +1,13 @@
 """Instant play must still have a search policy after its first large merge."""
 
 import math
-import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 from kev2048_release.game import legal
-from kev2048_release.teacher import Teacher
+from kev2048_release.teacher import Teacher, library_info
 
 if __package__:
     from .wide_teacher import PlayTeacher, _legal_slides, _search
@@ -16,6 +16,18 @@ else:
 
 
 NATIVE = Path(__file__).resolve().parents[1] / ".cache" / "teacher-build-v2"
+
+
+def _native_teacher_available():
+    try:
+        lib_path, _ = library_info(NATIVE)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return lib_path.is_file() and (
+        (sys.platform == "win32" and lib_path.suffix == ".dll")
+        or (sys.platform == "darwin" and lib_path.suffix == ".dylib")
+        or (sys.platform.startswith("linux") and lib_path.suffix == ".so")
+    )
 
 
 class WideTeacherTests(unittest.TestCase):
@@ -48,7 +60,7 @@ class WideTeacherTests(unittest.TestCase):
         dead = (131072, 2, 4, 8, 2, 4, 8, 16, 4, 8, 16, 32, 8, 16, 32, 64)
         self.assertEqual(self.teacher.values(dead), {})
 
-    @unittest.skipUnless(os.name == "nt" and (NATIVE / "teacher.dll").is_file(), "pinned native teacher unavailable")
+    @unittest.skipUnless(_native_teacher_available(), "pinned native teacher unavailable")
     def test_wide_search_agrees_with_calibrated_depth_three_teacher(self):
         teacher = Teacher(NATIVE, depth=3)
         boards = (

@@ -8,6 +8,28 @@ from .data import digest
 from .game import DIRS, legal
 
 REVISION = "41e298f4571a9505e421e3a19af7a1cb372a368c"
+ALLOWED_LIBRARY_SUFFIXES = (".dll", ".dylib", ".so")
+
+
+def library_info(folder, manifest=None):
+    """Return (library_path, expected_sha256) from a teacher build directory."""
+    folder = Path(folder).resolve()
+    if manifest is None:
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    name = manifest.get("library") or "teacher.dll"
+    if (
+        not isinstance(name, str)
+        or "/" in name
+        or "\\" in name
+        or name in ("", ".", "..")
+        or Path(name).name != name
+        or Path(name).suffix.lower() not in ALLOWED_LIBRARY_SUFFIXES
+    ):
+        raise ValueError(f"Invalid teacher library filename: {name!r}")
+    expected = manifest.get("library_sha256") or manifest.get("dll_sha256")
+    if not isinstance(expected, str) or not expected:
+        raise ValueError("Missing teacher library SHA-256 in manifest")
+    return folder / name, expected
 
 
 def pack(state):
@@ -29,10 +51,11 @@ class Teacher:
         self.manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
         if self.manifest["revision"] != REVISION or self.manifest["chance_cutoff"] != 1e-4:
             raise ValueError("Unexpected teacher source or search threshold")
-        if digest(folder / "teacher.dll") != self.manifest["dll_sha256"]:
-            raise ValueError("Teacher DLL digest mismatch")
+        lib_path, expected_sha = library_info(folder, self.manifest)
+        if digest(lib_path) != expected_sha:
+            raise ValueError("Teacher library digest mismatch")
         self.depth = depth
-        self.dll = ctypes.CDLL(str(folder / "teacher.dll"))
+        self.dll = ctypes.CDLL(str(lib_path))
         self.dll.kev_teacher_abi.restype = ctypes.c_int
         if self.dll.kev_teacher_abi() != 1:
             raise ValueError("Unexpected teacher ABI")

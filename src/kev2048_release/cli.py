@@ -52,7 +52,7 @@ def cli_parser():
         s.add_argument("--base",type=Path,required=True)
         s.add_argument("--checkpoint",type=Path,required=True)
         s.add_argument("--out",type=Path,required=True,help="New output directory; will not overwrite")
-        s.add_argument("--device",choices=("cpu","cuda"),default="cpu")
+        s.add_argument("--device",choices=("cpu","cuda","mps"),default="cpu")
         s.add_argument("--threads",type=int,default=2)
         if c=="train":
             s.add_argument("--data",type=Path,default=Path("data/stock_scale"))
@@ -60,6 +60,8 @@ def cli_parser():
             s.add_argument("--require-historical-init",action="store_true")
             s.add_argument("--feature-cache",type=Path,help="Reuse stock training features in this local directory")
         else:
+            s.add_argument("--backend",choices=("torch","mlx","auto"),default="torch",
+                help="Inference backend (torch=FP32 exact; mlx/auto=Metal bf16 on Apple Silicon when mlx-lm is installed)")
             s.add_argument("--seed",type=int,action="append",required=True)
             s.add_argument("--cap",type=int,default=400)
     return p

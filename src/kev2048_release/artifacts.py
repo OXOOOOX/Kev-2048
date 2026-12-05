@@ -66,7 +66,7 @@ def official_features(tok, model, rows):
     import torch
     from . import native
 
-    if model.training or model.head.training:
+    if getattr(model, "training", False) or model.head.training:
         raise ValueError("Official feature extraction requires evaluation mode")
     captured = []
 

@@ -11,7 +11,7 @@
 
 见 [TRAINING.md](TRAINING.md)。先跑规则与数据校验，再按文档准备固定版本的 Kev 模型，运行小规模训练和评测。正式配方及训练/验证盘面在 `data/stock_scale/`。**下载权重是单独的步骤**；此仓库不内置上游模型、训练环境或云端检查点。新的运行结果请放在本地 `runs/`，不要直接覆盖历史档案。
 
-Windows 笔记本可以按 [PowerShell 测速步骤](TRAINING.md#benchmark-the-windows-laptop-powershell)对照同一训练配置的 CPU 和 CUDA 用时；启动、编码、训练和重载分开记录。
+Windows 笔记本可以按 [PowerShell 测速步骤](TRAINING.md#benchmark-the-windows-laptop-powershell)对照同一训练配置的 CPU 和 CUDA 用时；启动、编码、训练和重载分开记录。Apple Silicon（macOS M 系列芯片）可以按 [Apple Silicon 使用与测速步骤](TRAINING.md#apple-silicon-macos-m-series)使用 `--device mps`、可选 `--backend mlx` 快速推理，并运行 `./start-workbench.sh` 启动工作台。
 
 ## 实验档案
 

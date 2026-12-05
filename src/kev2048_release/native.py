@@ -1,8 +1,6 @@
 """Actual native Kev, lazily imported by the no-dependency CLI."""
 import copy, gc, os, random, shutil, statistics, time
 import inspect
-import platform
-import subprocess
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",TOKENIZERS_PARALLELISM="false")
@@ -11,7 +9,7 @@ from torch.nn import functional as F
 from kev.checkpoint import Checkpoint, LoadOptions, write_meta
 from kev.api import SystemOneRequest, to_record
 from kev.model import rows_of
-from . import feature_cache
+from . import device as device_mod, feature_cache
 from .assets import FILES
 from .data import digest,write
 from .game import Game,legal,nested
@@ -23,13 +21,26 @@ PROMPT=("Choose the strongest legal slide for 2048. Plan for long-term survival 
 def require(ok,msg):
     if not ok:raise RuntimeError(msg)
 
-def local_model(base,path,device):
+def local_model(base,path,device,*,backend="torch"):
     names=("head.pt",*FILES)
     require(base.is_dir() and (base/"config.json").is_file(),"Use --base with a local Qwen snapshot (see TRAINING.md)")
     require(all((path/n).is_file() for n in names),"Use --checkpoint with official local Kev directory or locally built V2")
-    if device=="cuda":require(torch.cuda.is_available(),"CUDA unavailable; install a compatible CUDA PyTorch wheel")
+    device=device_mod.require_available(device)
+    resolved_backend=device_mod.resolve_inference_backend(device,backend)
     ck=Checkpoint(str(path.resolve())); meta=copy.copy(ck.meta)
     require(meta.weights=="lora" and meta.head_dim==256,"Expected native Kev 0.8B LoRA checkpoint")
+    if resolved_backend=="mlx":
+        from kev.model import load_tokenizer, pad_id
+        from kev.mlx_model import MLXDecisionModel, load_base, merge_lora
+        tok=load_tokenizer(str(base.resolve()))
+        lm=load_base(str(base.resolve()))
+        merge_lora(lm,str(path.resolve()),1.0)
+        m=MLXDecisionModel(lm,pad_id(tok),head_dim=meta.head_dim)
+        m.head.load_state_dict(meta.head)
+        m.head.temperature=1.0
+        m.head.requires_grad_(False).eval()
+        m.eval()
+        return tok,m,meta
     ck.meta.base=str(base.resolve());ck.meta.base_revision=None
     tok,m=ck.load(device,LoadOptions(dtype=torch.float32,merge=True,temperature=1.0))
     return tok,m.requires_grad_(False).eval(),meta
@@ -59,14 +70,17 @@ def parity(tok,m,rows,cache):
     require(max(err)<=1e-5,"Native cache probability parity exceeds 1e-5; use validated CPU FP32")
     return {"rows":len(rows),"max_abs_probability_error":max(err)}
 
-def cache(tok,m,rows,split):
+def cache(tok,m,rows,split,device=None):
     out=[]
+    resolved_device=device or str(getattr(m,"device","cpu"))
     for i in range(0,len(rows),8):
         vv=hidden(tok,m,rows[i:i+8])
         require(all(a.dtype==b.dtype==torch.float32 and torch.isfinite(a).all() and torch.isfinite(b).all() for a,b in vv),
                 "Nonfinite or unexpected-dtype hidden tokens")
         out.extend(vv)
-        if len(out)%64==0 or len(out)==len(rows):print(f"{split}: cached {len(out)}/{len(rows)}",flush=True)
+        if len(out)%64==0 or len(out)==len(rows):
+            if resolved_device=="mps":device_mod.empty_cache("mps")
+            print(f"{split}: cached {len(out)}/{len(rows)}",flush=True)
     return out
 
 @torch.no_grad()
@@ -100,52 +114,19 @@ def jsonl(path,rows):
         for r in rows:f.write(json.dumps(r,allow_nan=False,separators=(",",":"))+"\n")
 
 def configure(args):
-    torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
-    torch.manual_seed(96729100)
-    torch.use_deterministic_algorithms(True)
-    if args.device=="cuda":
-        torch.backends.cuda.matmul.allow_tf32=False
-        torch.backends.cudnn.allow_tf32=False
+    device_mod.configure_runtime(args.device,args.threads,seed=96729100)
 
 def _encoding_identity(tok, m, meta, device):
     packages = {}
     for name in ("torch", "kev", "transformers", "peft", "tokenizers", "pydantic", "accelerate",
-                 "kernels", "causal-conv1d", "flash-linear-attention", "fla-core", "triton", "triton-windows"):
+                 "kernels", "causal-conv1d", "flash-linear-attention", "fla-core", "triton", "triton-windows",
+                 "mlx", "mlx-lm"):
         try:
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = None
 
-    runtime = {
-        "device": device,
-        "platform": platform.platform(),
-        "processor": platform.processor(),
-        "torch": torch.__version__,
-        "threads": torch.get_num_threads(),
-        "interop_threads": torch.get_num_interop_threads(),
-        "deterministic": torch.are_deterministic_algorithms_enabled(),
-        "matmul_precision": torch.get_float32_matmul_precision(),
-    }
-    if device == "cuda":
-        props = torch.cuda.get_device_properties(device)
-        try:
-            driver = subprocess.run(
-                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-                check=True, capture_output=True, text=True, timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).stdout.splitlines()
-        except (OSError, subprocess.SubprocessError):
-            driver = []
-        runtime.update(
-            gpu=props.name, compute_capability=[props.major, props.minor], gpu_uuid=str(getattr(props, "uuid", None)),
-            cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version(), driver=sorted(set(driver)),
-            matmul_tf32=torch.backends.cuda.matmul.allow_tf32, cudnn_tf32=torch.backends.cudnn.allow_tf32,
-            attention_kernels={name: getattr(torch.backends.cuda, name)() for name in
-                               ("flash_sdp_enabled", "math_sdp_enabled", "mem_efficient_sdp_enabled", "cudnn_sdp_enabled")},
-            cuda_env={name: os.environ.get(name) for name in
-                      ("CUBLAS_WORKSPACE_CONFIG", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "NVIDIA_TF32_OVERRIDE")},
-        )
+    runtime = device_mod.runtime_identity(device, backend="torch")
     return {
         "prompt": PROMPT,
         "encoder_source": [inspect.getsource(fn) for fn in (record, hidden, cache, local_model)],
@@ -166,7 +147,7 @@ def _encoding_identity(tok, m, meta, device):
 def _training_features(args, lock, data, tok, model, meta, inputs):
     rows = data["train"]
     if inputs is None:
-        features = cache(tok, model, rows, "train")
+        features = cache(tok, model, rows, "train", device=args.device)
         return features, parity(tok, model, rows[:8], features[:8]), {"status": "disabled"}
 
     encoder = _encoding_identity(tok, model, meta, args.device)
@@ -182,7 +163,7 @@ def _training_features(args, lock, data, tok, model, meta, inputs):
         info["reason"] = reason
     print(f"train feature cache {info['status']}: {path}" + (f" ({reason})" if reason else ""), flush=True)
     if features is None:
-        features = cache(tok, model, rows, "train")
+        features = cache(tok, model, rows, "train", device=args.device)
     verification = parity(tok, model, rows[:8], features[:8])
     if reason is not None:
         feature_cache.write_features(path, key, features, counts, hidden_size)
@@ -191,8 +172,8 @@ def _training_features(args, lock, data, tok, model, meta, inputs):
 def train(args,lock,data):
     timing={}
     def mark(phase,started):
-        # CUDA execution is asynchronous; complete queued work before finishing a phase.
-        if args.device=="cuda" and torch.cuda.is_initialized():torch.cuda.synchronize()
+        # Accelerator execution can be asynchronous; complete queued work before finishing a phase.
+        device_mod.sync(args.device)
         t=time.perf_counter()
         timing[phase+"_seconds"]=t-started
         return t
@@ -227,6 +208,7 @@ def train(args,lock,data):
             loss.backward();torch.nn.utils.clip_grad_norm_(head.parameters(),1.,error_if_nonfinite=True);opt.step()
             ll.append(float(loss.detach()))
         losses.append(statistics.mean(ll))
+        if args.device=="mps":device_mod.empty_cache("mps")
     start=mark("head_fit",start)
     base_weights=m.head.state_dict()
     changed={k:int((p!=base_weights[k]).sum()) for k,p in head.state_dict().items()}
@@ -240,13 +222,13 @@ def train(args,lock,data):
     write(args.out/"head-lock.json",dict(head_sha256=cksha,preset=args.preset,changed=changed))
     start=mark("checkpoint_save",start)
     # No development board passes through the model until the final checkpoint is written and hashed.
-    df=cache(tok,m,dv,"dev")
+    df=cache(tok,m,dv,"dev",device=args.device)
     old=evaluate(m.head,dv,df)
     new=evaluate(head.eval(),dv,df)
     start=mark("development_evaluation",start)
     del tok,m,head,base_weights,opt,trf,refs,meta
     gc.collect()
-    if args.device=="cuda":torch.cuda.empty_cache()
+    device_mod.empty_cache(args.device)
     t,reloaded,_=local_model(args.base,heads,args.device)
     pr=parity(t,reloaded,dv[:8],df[:8])
     require(evaluate(reloaded.head,dv,df)==new and digest(heads/"head.pt")==cksha,"Checkpoint reload mismatch")
@@ -265,8 +247,10 @@ def train(args,lock,data):
 
 def play(args):
     configure(args)
+    requested_backend=getattr(args,"backend","torch")
+    resolved_backend=device_mod.resolve_inference_backend(args.device,requested_backend)
     args.out.mkdir(parents=True,exist_ok=False)
-    tok,m,_=local_model(args.base,args.checkpoint,args.device)
+    tok,m,_=local_model(args.base,args.checkpoint,args.device,backend=resolved_backend)
     result=[]
     with (args.out/"moves.jsonl").open("x",encoding="utf-8") as f:
         import json
@@ -281,5 +265,6 @@ def play(args):
                     probabilities=dict(zip(opts,p.tolist())),gained=gain,spawn=spawn,score=g.score,tile=max(g.state)))+"\n")
                 f.flush()
             result.append(dict(seed=seed,turn=g.turn,score=g.score,tile=max(g.state),stop="cap" if legal(g.state) else "terminal"))
-    report=dict(checkpoint_head_sha256=digest(args.checkpoint/"head.pt"),device=args.device,cap=args.cap,games=result)
+    report=dict(checkpoint_head_sha256=digest(args.checkpoint/"head.pt"),device=args.device,backend=resolved_backend,
+                dtype="bf16" if resolved_backend=="mlx" else "fp32",cap=args.cap,games=result)
     write(args.out/"result.json",report);return report

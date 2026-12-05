@@ -24,7 +24,9 @@
 
 ## 训练控制台
 
-Windows 下双击仓库根目录的 `start-workbench.bat` 即可打开工作台。首次启动会选择空闲端口，并把实际监听的端口记在 `.local/workbench-port`。下次启动优先使用这个端口，被占用时会另选空闲端口、更新记录并打开新地址。需要指定端口时可运行 `.\start-workbench.bat --port 5915`。指定的端口被占用时，启动窗口会报告错误。
+Windows 下双击仓库根目录的 `start-workbench.bat` 即可打开工作台；macOS / Linux 下可运行 `./start-workbench.sh`（或给予执行权限后双击 `start-workbench.command`；如仓库首次检出缺少可执行位，先执行 `chmod +x start-workbench.sh start-workbench.command`）。首次启动会选择空闲端口，并把实际监听的端口记在 `.local/workbench-port`。下次启动优先使用这个端口，被占用时会另选空闲端口、更新记录并打开新地址。需要指定端口时可运行 `.\start-workbench.bat --port 5915` 或 `./start-workbench.sh --port 5915`。指定的端口被占用时，启动窗口会报告错误。
+
+> macOS 浏览器建议：回看目录的文件夹选择器和播报 `.ogg` 音频在 Chrome / Edge 中支持最完整；Safari 对 Ogg Vorbis 音频与目录选择器支持有限。
 
 打开控制台无需加载模型或 PyTorch。用 Python 3.12 或 3.13，从仓库根目录运行：
 
@@ -74,7 +76,7 @@ python workbench/live.py --watch "整局开发评测:gameplay:runs/gameplay-dev-
 
 对局的开局和每步决策会暂存在本机服务内存。推理可以暂停、继续或提前停止，时间轴可以逐步或连续回看当前对局，多个模型同步跳转到所选步数。对局结束后，点星标会把本次整组走法存入 `runs/instant-play/`，并自动列在「回看」的本机存档里。开下一局或重启本机服务会丢弃未星标的对局。
 
-模型按需加载。官方基线需有本地权重，候选来自已完成的决策头训练，搜索老师使用已有的校准记录。默认使用 CPU；`--device cuda` 可以显式指定 CUDA。用 `--monitor-only` 运行时可以使用控制台和回看。旧版单模型页仍可用 `--enable-live-console` 从 [独立控制台](http://127.0.0.1:8765/console) 打开。
+模型按需加载。官方基线需有本地权重，候选来自已完成的决策头训练，搜索老师使用已有的校准记录。默认使用 CPU；`--device cuda` 可以显式指定 CUDA，Apple Silicon Mac 可使用 `--device mps`（并在已安装 `mlx-lm` 时配合 `--backend auto` 或 `--backend mlx` 加速单模型即时游玩）。用 `--monitor-only` 运行时可以使用控制台和回看。旧版单模型页仍可用 `--enable-live-console` 从 [独立控制台](http://127.0.0.1:8765/console) 打开。
 
 ## 检查及重建
 

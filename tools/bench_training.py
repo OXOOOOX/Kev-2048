@@ -1,4 +1,4 @@
-"""Compare CPU and CUDA with the same offline native Kev training preset."""
+"""Compare CPU and an accelerator (CUDA or Apple Silicon MPS) with the same offline native Kev training preset."""
 import argparse
 import json
 from pathlib import Path
@@ -8,6 +8,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from kev2048_release import device as device_mod
+
 PHASES = (
     "initial_model_load_seconds", "train_encoding_seconds", "head_fit_seconds",
     "checkpoint_save_seconds", "development_evaluation_seconds", "official_reload_seconds",
@@ -22,7 +25,9 @@ def options():
     p.add_argument("--data", type=Path, default=ROOT / "data" / "stock_scale")
     p.add_argument("--out", type=Path, required=True, help="New output directory, preferably under runs/")
     p.add_argument("--threads", type=int, default=2)
-    p.add_argument("--repeats", type=int, default=1, help="Runs per device; even repeats alternate CPU/CUDA order")
+    p.add_argument("--repeats", type=int, default=1, help="Runs per device; even repeats alternate CPU/accelerator order")
+    p.add_argument("--accelerator", choices=["auto", "cuda", "mps"], default="auto",
+                   help="Accelerator to compare against CPU (auto picks cuda, then mps)")
     p.add_argument("--dry-run", action="store_true", help="Print the command plan without importing ML dependencies or creating files")
     args = p.parse_args()
     if min(args.repeats, args.threads) < 1:
@@ -30,9 +35,21 @@ def options():
     return args
 
 
-def plan(args):
+def resolve_accelerator(choice: str, *, dry_run: bool = False) -> str:
+    if choice != "auto":
+        return choice
+    if dry_run:
+        return "mps" if sys.platform == "darwin" else "cuda"
+    found = device_mod.default_accelerator()
+    if found == "cpu":
+        raise RuntimeError("No CUDA or MPS accelerator is available; pass --accelerator cuda or --accelerator mps explicitly if testing")
+    return found
+
+
+def plan(args, accelerator=None):
+    accel = resolve_accelerator(getattr(args, "accelerator", "auto"), dry_run=True) if accelerator is None else accelerator
     for number in range(1, args.repeats + 1):
-        order = ("cpu", "cuda") if number % 2 else ("cuda", "cpu")
+        order = ("cpu", accel) if number % 2 else (accel, "cpu")
         for device in order:
             name = f"{number:02}-{device}"
             tag = dict(name=name, repeat=number, device=device)
@@ -50,7 +67,8 @@ def record(path, item):
 
 
 def benchmark(args, runner=subprocess.run, clock=time.perf_counter):
-    commands = list(plan(args))
+    accelerator = resolve_accelerator(getattr(args, "accelerator", "auto"), dry_run=args.dry_run)
+    commands = list(plan(args, accelerator=accelerator))
     if args.dry_run:
         for _, argv in commands:
             print(json.dumps(argv, ensure_ascii=False))
@@ -58,7 +76,8 @@ def benchmark(args, runner=subprocess.run, clock=time.perf_counter):
     args.out.mkdir(parents=True, exist_ok=False)
     file = args.out / "benchmark.json"
     runs = []
-    report = dict(preset=args.preset, threads=args.threads, repeats=args.repeats, completed=False, runs=runs)
+    report = dict(preset=args.preset, accelerator=accelerator, threads=args.threads, repeats=args.repeats,
+                  completed=False, runs=runs)
     reference = None
     for tag, argv in commands:
         name = tag["name"]
@@ -93,15 +112,18 @@ def benchmark(args, runner=subprocess.run, clock=time.perf_counter):
         record(file, report)
     report["completed"] = True
     report["protocol"] = reference
+    devices = ("cpu", accelerator)
     report["median_wall_seconds"] = {
-        d: median(r["process_wall_seconds"] for r in runs if r["device"] == d) for d in ("cpu", "cuda")
+        d: median(r["process_wall_seconds"] for r in runs if r["device"] == d) for d in devices
     }
     report["median_phase_seconds"] = {
         d: {phase: median(r["timing"][phase] for r in runs if r["device"] == d) for phase in PHASES}
-        for d in ("cpu", "cuda")
+        for d in devices
     }
-    if report["median_wall_seconds"]["cuda"] > 0:
-        report["wall_speedup_cpu_over_cuda"] = report["median_wall_seconds"]["cpu"] / report["median_wall_seconds"]["cuda"]
+    if report["median_wall_seconds"][accelerator] > 0:
+        report[f"wall_speedup_cpu_over_{accelerator}"] = (
+            report["median_wall_seconds"]["cpu"] / report["median_wall_seconds"][accelerator]
+        )
     record(file, report)
     print(f"Comparison saved: {file}")
     return 0

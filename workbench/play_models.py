@@ -19,8 +19,10 @@ import time
 
 from kev2048_release.assets import BASE_DIGEST, FILES, ORIGINAL_DIGESTS
 from kev2048_release.data import digest
+from kev2048_release import device as device_mod
 from kev2048_release.game import legal, nested
 from kev2048_release.artifacts import identity, load_plan
+from kev2048_release.teacher import library_info
 from kev2048_release.head_capacity.canonical_d4 import DIRECTIONS, canonicalize_board_bl, inverse_action
 
 if __package__:
@@ -775,7 +777,7 @@ def teacher_setup(runs, preparation):
             folder = Path(plan["teacher_dir"])
             if (gate.get("passed") is True and gate.get("completed") == plan["teacher_games"]
                     and gate.get("successes", 0) >= plan["teacher_required_successes"]
-                    and (folder / "teacher.dll").is_file()):
+                    and library_info(folder)[0].is_file()):
                 return folder, depth
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             continue
@@ -989,7 +991,11 @@ class ModelLibrary:
                 native.configure(self.args)
                 self.configured = True
             self.tokenizer, self.model, self.meta = native.local_model(
-                self.args.base, self.args.checkpoint, self.args.device)
+                self.args.base,
+                self.args.checkpoint,
+                self.args.device,
+                backend=getattr(self.args, "backend", "torch"),
+            )
             self.heads["official"] = self.model.head
 
     @staticmethod
@@ -1170,8 +1176,7 @@ class ModelLibrary:
                     (features,) = official_features(tokenizer, model, [
                         dict(board=nested(state), valid_moves=options)
                     ])
-                    if device == "cuda":
-                        torch.cuda.synchronize()
+                    device_mod.sync(device)
                     encode_ms = (time.perf_counter() - started) * 1000 / len(names)
                     for name in names:
                         started = time.perf_counter()
@@ -1211,13 +1216,11 @@ class ModelLibrary:
                         raise ValueError(f"Unsupported LoRA prompt_mode: {prompt_mode!r}")
 
                     lora_model.lm.set_adapter(lora_adapters[name])
-                    if device == "cuda":
-                        torch.cuda.synchronize()
+                    device_mod.sync(device)
                     started = time.perf_counter()
                     (features,) = fit.encoded_features(lora_model, [enc])
                     probs = lora_heads[name](*features).float().softmax(-1).cpu().tolist()
-                    if device == "cuda":
-                        torch.cuda.synchronize()
+                    device_mod.sync(device)
                     elapsed_ms = (time.perf_counter() - started) * 1000
                     raw_map = {inverse_action(cd, tid): float(p) for cd, p in zip(canon_valid, probs, strict=True)}
                     ordered = {d: raw_map[d] for d in orig_options}

@@ -14,6 +14,12 @@ git -C .cache/teacher-2048-ai checkout --detach 41e298f4571a9505e421e3a19af7a1cb
 .\.venv\Scripts\python.exe tools/build_teacher.py --out .cache/teacher-build-v2
 ```
 
+在 macOS（Apple Silicon）上需先安装 Xcode Command Line Tools（`xcode-select --install`），再运行同一构建脚本；`tools/build_teacher.py` 会自动调用 `clang++`（`-std=c++17 -ffp-contract=off -dynamiclib`）生成 `libteacher.dylib` 并写入 `manifest.json`：
+
+```sh
+python tools/build_teacher.py --out .cache/teacher-build-mac
+```
+
 构建清单记录源码、包装层、DLL 和构建日志的 SHA-256，保留上游许可证及 MSVC 参数。包装层固定 root 后深度 3/4/5，每个根动作独立创建缓存，保留上游 `1e-4` 概率剪枝和 `std::map` 缓存语义。它是带剪枝和上游缓存近似的启发式搜索，估值不是合并得分或胜率。深度 3 表示根动作后最多三轮“落子、玩家滑动”，叶子是滑动后、下次落子前的盘面。
 
 Python `Game` 负责所有开局、落子、得分和轨迹；C++ 只提供滑动核对与动作估值。所有正式采集局在首次达到 2048、自然终局或 5,000 步时结束。受扰动老师以固定 10% 概率改走次优合法方向，再继续搜索。
