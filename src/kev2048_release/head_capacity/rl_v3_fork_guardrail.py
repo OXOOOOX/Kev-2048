@@ -451,6 +451,7 @@ def collect_v3_rollouts_and_forks(
     step_cap: int = GAME_CAP,
     infer_batch_size: int = 32,
     device: str = "cuda",
+    amp_bf16: bool = False,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Collect full rollouts with V3 snake-chain reward, fit cross-fitted ValueCritic + GAE,
@@ -526,7 +527,9 @@ def collect_v3_rollouts_and_forks(
                 continue
 
             canon_rows = [{"board": cb, "valid_moves": cv} for _, cb, cv, _ in ready]
-            batch_logits, batch_h = _predict_logits_and_hdecide(reloaded, canon_rows, batch_size=infer_batch_size)
+            batch_logits, batch_h = _predict_logits_and_hdecide(
+                reloaded, canon_rows, batch_size=infer_batch_size, amp_bf16=amp_bf16
+            )
             h_chunks.append(batch_h)
 
             for (ep_id, canon_board, canon_valid, tid), logits in zip(ready, batch_logits, strict=True):
@@ -602,7 +605,7 @@ def collect_v3_rollouts_and_forks(
         # Re-evaluate current policy logits on reservoir fork candidates so old_logits are 100% on-policy!
         if fork_candidates:
             fc_rows = [{"board": f["board"], "valid_moves": f["valid_moves"]} for f in fork_candidates]
-            fc_preds = reloaded.predict_rows(fc_rows, batch_size=max(32, infer_batch_size))
+            fc_preds = reloaded.predict_rows(fc_rows, batch_size=max(32, infer_batch_size), amp_bf16=amp_bf16)
             for f_tr, fp in zip(fork_candidates, fc_preds, strict=True):
                 f_tr = dict(f_tr)
                 f_tr["old_logits"] = [float(v) for v in fp["logits"]]
@@ -690,7 +693,7 @@ def collect_v3_rollouts_and_forks(
                     continue
 
                 b_rows = [{"board": cb, "valid_moves": cv} for _, cb, cv, _ in ready_b]
-                b_preds = reloaded.predict_rows(b_rows, batch_size=max(32, infer_batch_size))
+                b_preds = reloaded.predict_rows(b_rows, batch_size=max(32, infer_batch_size), amp_bf16=amp_bf16)
                 for (b_id, cb, cv, tid), pred in zip(ready_b, b_preds, strict=True):
                     bst = branches[b_id]
                     fg = bst["game"]
@@ -706,7 +709,9 @@ def collect_v3_rollouts_and_forks(
 
             if horizon_bootstrap_pending:
                 boot_rows = [{"board": cb, "valid_moves": cv} for _, _, _, cb, cv in horizon_bootstrap_pending]
-                _, boot_h = _predict_logits_and_hdecide(reloaded, boot_rows, batch_size=max(32, infer_batch_size))
+                _, boot_h = _predict_logits_and_hdecide(
+                    reloaded, boot_rows, batch_size=max(32, infer_batch_size), amp_bf16=amp_bf16
+                )
                 boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device=device)
                 for (f_idx, a_idx, rewards, _, _), bv in zip(horizon_bootstrap_pending, boot_vs, strict=True):
                     ret = float(bv)
@@ -783,10 +788,14 @@ def run_ppo_v3_iteration(
     trial_label: str = TRIAL_LABEL,
     min_steps_before_kl_stop: int = 24,
     device: str = "cuda",
+    amp_bf16: bool = False,
+    gradient_checkpointing: bool = True,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Run one V3 PPO epoch with persistent AdamW and asymmetric blunder guardrail."""
-    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt, device=device)
+    tok, model, meta = improve_lora._unmerged(
+        BASE_DIR, cur_ckpt, device=device, gradient_checkpointing=gradient_checkpointing
+    )
     try:
         fit.no_dropout(model)
         dropout_checked = assert_all_dropout_zero(model)
@@ -832,7 +841,27 @@ def run_ppo_v3_iteration(
         early_stop_reason: str | None = None
         step0_check: dict[str, float] | None = None
 
-        active_micro = min(microbatch, batch_size)
+        active_micro = min(
+            microbatch,
+            batch_size,
+            device_mod.max_safe_microbatch(device, gradient_checkpointing=gradient_checkpointing),
+        )
+        if amp_bf16:
+            with torch.no_grad(), device_mod.autocast_context(device, amp_bf16=True):
+                for s_i in range(0, len(encoded_all), active_micro):
+                    sub_r = train_records[s_i : s_i + active_micro]
+                    sub_e = encoded_all[s_i : s_i + active_micro]
+                    outs = live_hidden_and_logits(model, sub_e)
+                    for tr, (z, _, _) in zip(sub_r, outs, strict=True):
+                        z_f32 = z.detach().float()
+                        zf = [float(v) for v in z_f32.cpu().tolist()]
+                        tr["old_logits"] = zf
+                        if not tr.get("is_fork"):
+                            tr["old_logp_T"] = float(
+                                torch.log_softmax(z_f32 / float(sampling_temp), dim=-1)[int(tr["action_idx"])].item()
+                            )
+                        if iter_idx == 1:
+                            tr["ref_logits"] = list(zf)
         for step_idx in range(1, steps_in_iter + 1):
             start_i = (step_idx - 1) * batch_size
             end_i = step_idx * batch_size
@@ -864,10 +893,12 @@ def run_ppo_v3_iteration(
                     for sub_s in range(0, batch_size, mb):
                         sub_r = batch_rows[sub_s : sub_s + mb]
                         sub_e = batch_encs[sub_s : sub_s + mb]
-                        outs = live_hidden_and_logits(model, sub_e)
+                        with device_mod.autocast_context(device, amp_bf16=amp_bf16):
+                            outs = live_hidden_and_logits(model, sub_e)
                         micro_losses: list[torch.Tensor] = []
                         for tr, (z, _, _) in zip(sub_r, outs, strict=True):
-                            pre_update_logits.append([float(v) for v in z.detach().float().cpu().tolist()])
+                            z = z.float()
+                            pre_update_logits.append([float(v) for v in z.detach().cpu().tolist()])
                             ref_z = torch.tensor(tr["ref_logits"], dtype=torch.float32, device=z.device)
                             b_vec = torch.tensor(tr["blunder_vec"], dtype=torch.float32, device=z.device)
                             if tr.get("is_fork"):
@@ -899,11 +930,11 @@ def run_ppo_v3_iteration(
                                     beta_ent=beta_ent,
                                     beta_blunder=beta_blunder,
                                 )
-                            if not bool(torch.isfinite(l_i)):
-                                raise RuntimeError(f"Non-finite V3 loss at iter={iter_idx} step={step_idx}")
                             micro_losses.append(l_i)
                             step_metrics.append(m_i)
                         msum = torch.stack(micro_losses).sum()
+                        if not bool(torch.isfinite(msum)):
+                            raise RuntimeError(f"Non-finite V3 loss at iter={iter_idx} step={step_idx}")
                         (msum / float(batch_size)).backward()
                         batch_loss_sum += float(msum.detach().item())
                     batch_loss_val = batch_loss_sum / float(batch_size)
@@ -1083,6 +1114,7 @@ def _run_v3_rep150(
     run_id: str,
     device: str = "cuda",
     teacher_dir: Path = TEACHER_DIR,
+    amp_bf16: bool = False,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Evaluate best V3 checkpoint on 150-seed cross-cohort dev pool vs R2, RL_GRPO_iter4, and P1_iter-001."""
@@ -1123,6 +1155,7 @@ def _run_v3_rep150(
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
             device=device,
+            amp_bf16=amp_bf16,
             watch=None,
         )
         cand_pairs[cname] = [(e, rep_dir) for e in eps]
@@ -1273,6 +1306,12 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 existing_epochs[int(rec["iter"])] = rec
 
     env_info = _collect_environment(device=device)
+    amp_bf16 = bool(getattr(args, "amp_bf16", False))
+    grad_ckpt_mode = str(getattr(args, "grad_checkpointing", "auto"))
+    use_grad_ckpt = device_mod.should_use_grad_checkpointing(device, grad_ckpt_mode, microbatch)
+    env_info["numeric_settings"]["autocast"] = amp_bf16
+    env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
+    env_info["numeric_settings"]["gradient_checkpointing"] = use_grad_ckpt
     resolved_cfg = {
         "schema_version": 1,
         "protocol_id": PROTOCOL_ID,
@@ -1283,9 +1322,12 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
         "init_ckpt": str(resolved_init),
         "init_hashes": init_hashes,
         "trial_label": str(args.trial_label),
-        "dtype": "float32",
+        "dtype": "bfloat16_amp" if amp_bf16 else "float32",
         "tf32": False,
-        "autocast": False,
+        "autocast": amp_bf16,
+        "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
+        "gradient_checkpointing": use_grad_ckpt,
+        "grad_checkpointing_mode": grad_ckpt_mode,
         "deterministic_algorithms": True,
         "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
         "lora_dropout_forced": 0.0,
@@ -1340,6 +1382,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="v3-val-base",
                 cap=val_cap,
                 device=device,
+                amp_bf16=amp_bf16,
             )
             ep0 = {
                 "iter": 0,
@@ -1399,6 +1442,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 step_cap=rollout_cap,
                 infer_batch_size=32,
                 device=device,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
             init_critic_state = collected["critic_state"]
@@ -1473,6 +1517,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 ref_ckpt=resolved_init,
                 infer_batch_size=32,
                 device=device,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
 
@@ -1500,6 +1545,8 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 trial_label=str(args.trial_label),
                 min_steps_before_kl_stop=min_steps_kl_stop,
                 device=device,
+                amp_bf16=amp_bf16,
+                gradient_checkpointing=use_grad_ckpt,
                 watch=progress,
             )
             global_step_offset += int(ppo_stats["steps_completed"])
@@ -1519,6 +1566,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name=f"v3-val-iter{iter_idx}",
                 cap=val_cap,
                 device=device,
+                amp_bf16=amp_bf16,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -1588,6 +1636,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 device=device,
                 teacher_dir=teacher_dir,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
 
@@ -1776,6 +1825,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-rep150", action="store_true")
     p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
     p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
+    p.add_argument("--amp-bf16", action="store_true", help="Enable BF16 autocast (keeps pointer readout & losses FP32)")
+    p.add_argument(
+        "--grad-checkpointing",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Gradient checkpointing policy ('auto' disables on >=16 GiB MPS for microbatch<=8)",
+    )
     return p
 
 

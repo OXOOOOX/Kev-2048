@@ -545,19 +545,25 @@ def _predict_logits_and_hdecide(
     rows: list[dict[str, Any]],
     *,
     batch_size: int = 32,
+    amp_bf16: bool = False,
 ) -> tuple[list[list[float]], torch.Tensor]:
-    """Single-pass merged FP32 forward returning per-row logits and stacked CPU float32 h_decide."""
+    """Single-pass merged forward returning per-row logits and stacked CPU float32 h_decide."""
     if not rows:
         return [], torch.zeros((0, 1024), dtype=torch.float32)
     encs = [native.record(reloaded.tok, reloaded.model, r) for r in rows]
+    dev = next(reloaded.model.parameters()).device.type
     all_logits: list[list[float]] = []
     all_h: list[torch.Tensor] = []
-    for start in range(0, len(rows), batch_size):
-        outs = live_hidden_and_logits(reloaded.model, encs[start : start + batch_size])
-        for z, h_d, _ in outs:
-            all_logits.append([float(v) for v in z.float().cpu().tolist()])
-            all_h.append(h_d.detach().float().cpu())
-    return all_logits, torch.stack(all_h, dim=0)
+    with device_mod.autocast_context(dev, amp_bf16=amp_bf16):
+        for start in range(0, len(rows), batch_size):
+            outs = live_hidden_and_logits(reloaded.model, encs[start : start + batch_size])
+            if not outs:
+                continue
+            batch_h = torch.stack([h_d for _, h_d, _ in outs], dim=0).detach().float().cpu()
+            all_h.append(batch_h)
+            for z, _, _ in outs:
+                all_logits.append([float(v) for v in z.float().cpu().tolist()])
+    return all_logits, (torch.cat(all_h, dim=0) if all_h else torch.zeros((0, 1024), dtype=torch.float32))
 
 
 def collect_full_and_forked_rollouts(
@@ -578,6 +584,7 @@ def collect_full_and_forked_rollouts(
     step_cap: int = GAME_CAP,
     infer_batch_size: int = 32,
     device: str = "cuda",
+    amp_bf16: bool = False,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Collect full rollouts (capturing h_decide in the same pass), fit cross-fitted ValueCritic + GAE,
@@ -654,7 +661,9 @@ def collect_full_and_forked_rollouts(
                 continue
 
             canon_rows = [{"board": cb, "valid_moves": cv} for _, cb, cv, _ in ready]
-            batch_logits, batch_h = _predict_logits_and_hdecide(reloaded, canon_rows, batch_size=infer_batch_size)
+            batch_logits, batch_h = _predict_logits_and_hdecide(
+                reloaded, canon_rows, batch_size=infer_batch_size, amp_bf16=amp_bf16
+            )
             h_chunks.append(batch_h)
 
             for (ep_id, canon_board, canon_valid, tid), logits in zip(ready, batch_logits, strict=True):
@@ -793,7 +802,7 @@ def collect_full_and_forked_rollouts(
                     continue
 
                 b_rows = [{"board": cb, "valid_moves": cv} for _, cb, cv, _ in ready_b]
-                b_preds = reloaded.predict_rows(b_rows, batch_size=max(32, infer_batch_size))
+                b_preds = reloaded.predict_rows(b_rows, batch_size=max(32, infer_batch_size), amp_bf16=amp_bf16)
                 for (b_id, _, cv, tid), pred in zip(ready_b, b_preds, strict=True):
                     bst = branches[b_id]
                     fg = bst["game"]
@@ -808,7 +817,9 @@ def collect_full_and_forked_rollouts(
             # Bootstrap unfinished horizon branches with ValueCritic(h_decide(s_H))
             if horizon_bootstrap_pending:
                 boot_rows = [{"board": cb, "valid_moves": cv} for _, _, _, cb, cv in horizon_bootstrap_pending]
-                _, boot_h = _predict_logits_and_hdecide(reloaded, boot_rows, batch_size=max(32, infer_batch_size))
+                _, boot_h = _predict_logits_and_hdecide(
+                    reloaded, boot_rows, batch_size=max(32, infer_batch_size), amp_bf16=amp_bf16
+                )
                 boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device=device)
                 for (f_idx, a_idx, rewards, _, _), bv in zip(horizon_bootstrap_pending, boot_vs, strict=True):
                     ret = float(bv)
@@ -872,6 +883,7 @@ def attach_ref_logits(
     ref_ckpt: Path,
     infer_batch_size: int = 32,
     device: str = "cuda",
+    amp_bf16: bool = False,
     watch: TrainingProgress | None = None,
 ) -> None:
     """Attach frozen reference-policy logits (anchor checkpoint) to every training record."""
@@ -891,7 +903,7 @@ def attach_ref_logits(
         done = 0
         for start in range(0, n, infer_batch_size * 8):
             chunk = rows[start : start + infer_batch_size * 8]
-            preds = reloaded.predict_rows(chunk, batch_size=infer_batch_size)
+            preds = reloaded.predict_rows(chunk, batch_size=infer_batch_size, amp_bf16=amp_bf16)
             for tr, pred in zip(records[start : start + len(chunk)], preds, strict=True):
                 tr["ref_logits"] = [float(v) for v in pred["logits"]]
             done += len(chunk)
@@ -935,10 +947,14 @@ def run_ppo_v2_iteration(
     trial_label: str = TRIAL_LABEL,
     min_steps_before_kl_stop: int = 32,
     device: str = "cuda",
+    amp_bf16: bool = False,
+    gradient_checkpointing: bool = True,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Run one PPO-v2 epoch (mixed GAE + State-Forked All-Action PPO) with persistent AdamW state."""
-    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt, device=device)
+    tok, model, meta = improve_lora._unmerged(
+        BASE_DIR, cur_ckpt, device=device, gradient_checkpointing=gradient_checkpointing
+    )
     try:
         fit.no_dropout(model)
         dropout_checked = assert_all_dropout_zero(model)
@@ -983,7 +999,27 @@ def run_ppo_v2_iteration(
         early_stop_reason: str | None = None
         step0_check: dict[str, float] | None = None
 
-        active_micro = min(microbatch, batch_size)
+        active_micro = min(
+            microbatch,
+            batch_size,
+            device_mod.max_safe_microbatch(device, gradient_checkpointing=gradient_checkpointing),
+        )
+        if amp_bf16:
+            with torch.no_grad(), device_mod.autocast_context(device, amp_bf16=True):
+                for s_i in range(0, len(encoded_all), active_micro):
+                    sub_r = train_records[s_i : s_i + active_micro]
+                    sub_e = encoded_all[s_i : s_i + active_micro]
+                    outs = live_hidden_and_logits(model, sub_e)
+                    for tr, (z, _, _) in zip(sub_r, outs, strict=True):
+                        z_f32 = z.detach().float()
+                        zf = [float(v) for v in z_f32.cpu().tolist()]
+                        tr["old_logits"] = zf
+                        if not tr.get("is_fork"):
+                            tr["old_logp_T"] = float(
+                                torch.log_softmax(z_f32 / float(sampling_temp), dim=-1)[int(tr["action_idx"])].item()
+                            )
+                        if iter_idx == 1:
+                            tr["ref_logits"] = list(zf)
         for step_idx in range(1, steps_in_iter + 1):
             start_i = (step_idx - 1) * batch_size
             end_i = step_idx * batch_size
@@ -1015,10 +1051,12 @@ def run_ppo_v2_iteration(
                     for sub_s in range(0, batch_size, mb):
                         sub_r = batch_rows[sub_s : sub_s + mb]
                         sub_e = batch_encs[sub_s : sub_s + mb]
-                        outs = live_hidden_and_logits(model, sub_e)
+                        with device_mod.autocast_context(device, amp_bf16=amp_bf16):
+                            outs = live_hidden_and_logits(model, sub_e)
                         micro_losses: list[torch.Tensor] = []
                         for tr, (z, _, _) in zip(sub_r, outs, strict=True):
-                            pre_update_logits.append([float(v) for v in z.detach().float().cpu().tolist()])
+                            z = z.float()
+                            pre_update_logits.append([float(v) for v in z.detach().cpu().tolist()])
                             ref_z = torch.tensor(tr["ref_logits"], dtype=torch.float32, device=z.device)
                             if tr.get("is_fork"):
                                 old_z = torch.tensor(tr["old_logits"], dtype=torch.float32, device=z.device)
@@ -1045,11 +1083,11 @@ def run_ppo_v2_iteration(
                                     beta_kl=beta_kl,
                                     beta_ent=beta_ent,
                                 )
-                            if not bool(torch.isfinite(l_i)):
-                                raise RuntimeError(f"Non-finite PPO-v2 loss at iter={iter_idx} step={step_idx}")
                             micro_losses.append(l_i)
                             step_metrics.append(m_i)
                         micro_sum = torch.stack(micro_losses).sum()
+                        if not bool(torch.isfinite(micro_sum)):
+                            raise RuntimeError(f"Non-finite PPO-v2 loss at iter={iter_idx} step={step_idx}")
                         (micro_sum / float(batch_size)).backward()
                         batch_loss_sum += float(micro_sum.detach().item())
                     batch_loss_val = batch_loss_sum / float(batch_size)
@@ -1289,6 +1327,7 @@ def _evaluate_greedy_seeds(
     stage_name: str,
     cap: int = GAME_CAP,
     device: str = "cuda",
+    amp_bf16: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     episodes = _play_arm_over_seeds_ab(
         arm_label=arm_label,
@@ -1302,6 +1341,7 @@ def _evaluate_greedy_seeds(
         infer_batch_size=INFER_BATCH_GAMEPLAY,
         merge_for_inference=True,
         device=device,
+        amp_bf16=amp_bf16,
         watch=None,
     )
     stats = compute_rich_arm_stats(episodes, games_dir, canonical_bl=True)
@@ -1316,6 +1356,7 @@ def _run_150_replication(
     run_id: str,
     device: str = "cuda",
     teacher_dir: Path = TEACHER_DIR,
+    amp_bf16: bool = False,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Evaluate best P1 checkpoint on the 150-seed cross-cohort dev pool against verified RL_GRPO_iter4 & DAgger_BL_R2."""
@@ -1353,6 +1394,7 @@ def _run_150_replication(
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
             device=device,
+            amp_bf16=amp_bf16,
             watch=None,
         )
         cand_pairs[cname] = [(e, rep_dir) for e in eps]
@@ -1682,6 +1724,12 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 existing_swa = rec
 
     env_info = _collect_environment(device=device)
+    amp_bf16 = bool(getattr(args, "amp_bf16", False))
+    grad_ckpt_mode = str(getattr(args, "grad_checkpointing", "auto"))
+    use_grad_ckpt = device_mod.should_use_grad_checkpointing(device, grad_ckpt_mode, microbatch)
+    env_info["numeric_settings"]["autocast"] = amp_bf16
+    env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
+    env_info["numeric_settings"]["gradient_checkpointing"] = use_grad_ckpt
     resolved_cfg = {
         "schema_version": 1,
         "protocol_id": PROTOCOL_ID,
@@ -1692,9 +1740,12 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
         "init_ckpt": str(resolved_init),
         "init_hashes": init_hashes,
         "trial_label": str(args.trial_label),
-        "dtype": "float32",
+        "dtype": "bfloat16_amp" if amp_bf16 else "float32",
         "tf32": False,
-        "autocast": False,
+        "autocast": amp_bf16,
+        "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
+        "gradient_checkpointing": use_grad_ckpt,
+        "grad_checkpointing_mode": grad_ckpt_mode,
         "deterministic_algorithms": True,
         "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
         "lora_dropout_forced": 0.0,
@@ -1740,6 +1791,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="rl-val-base",
                 cap=val_cap,
                 device=device,
+                amp_bf16=amp_bf16,
             )
             ep0 = {
                 "iter": 0,
@@ -1798,6 +1850,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 step_cap=rollout_cap,
                 infer_batch_size=32,
                 device=device,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
             init_critic_state = collected["critic_state"]
@@ -1827,6 +1880,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 ref_ckpt=resolved_init,
                 infer_batch_size=32,
                 device=device,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
 
@@ -1853,6 +1907,8 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 trial_label=str(args.trial_label),
                 min_steps_before_kl_stop=min_steps_kl_stop,
                 device=device,
+                amp_bf16=amp_bf16,
+                gradient_checkpointing=use_grad_ckpt,
                 watch=progress,
             )
             global_step_offset += int(ppo_stats["steps_completed"])
@@ -1872,6 +1928,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name=f"rl-val-iter{iter_idx}",
                 cap=val_cap,
                 device=device,
+                amp_bf16=amp_bf16,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -1947,6 +2004,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="rl-val-swa",
                 cap=val_cap,
                 device=device,
+                amp_bf16=amp_bf16,
             )
             swa_rec = {
                 "iter": "swa",
@@ -1992,6 +2050,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 device=device,
                 teacher_dir=teacher_dir,
+                amp_bf16=amp_bf16,
                 watch=progress,
             )
 
@@ -2050,6 +2109,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-rep150", action="store_true")
     p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
     p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
+    p.add_argument("--amp-bf16", action="store_true", help="Enable BF16 autocast (keeps pointer readout & losses FP32)")
+    p.add_argument(
+        "--grad-checkpointing",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Gradient checkpointing policy ('auto' disables on >=16 GiB MPS for microbatch<=8)",
+    )
     return p
 
 

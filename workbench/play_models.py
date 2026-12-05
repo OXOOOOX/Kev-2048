@@ -846,6 +846,8 @@ class ModelLibrary:
         self._loaded_head_pins = {}
         self.lora_model, self.lora_tokenizer, self.lora_meta = None, None, None
         self.lora_heads = {}
+        self.mlx_lora_models = {}
+        self.mlx_lora_tokenizers = {}
         self._lora_adapter_names = {}
         self._loaded_lora_pins = {}
         self._lora_specs = {}
@@ -885,7 +887,7 @@ class ModelLibrary:
     def _public_models(self, candidates, teacher_spec, evaluations, lora_candidates=None):
         with self._lock:
             loaded = set(self.heads)
-            loaded_lora = set(self.lora_heads)
+            loaded_lora = set(self.lora_heads) | set(self.mlx_lora_models)
             if lora_candidates is None:
                 lora_candidates = dict(self.lora_candidates)
             old_by_id = {item.get("id"): item for item in self.models if isinstance(item, dict)}
@@ -1127,7 +1129,9 @@ class ModelLibrary:
             spec = self.lora_candidates.get(name)
             pin = ((spec["checkpoint_files"]["head.pt"], spec["checkpoint_files"]["adapter_model.safetensors"])
                    if spec else None)
-            if name in self.lora_heads and (spec is None or self._loaded_lora_pins.get(name) == pin):
+            if (name in self.lora_heads or name in self.mlx_lora_models) and (
+                spec is None or self._loaded_lora_pins.get(name) == pin
+            ):
                 return
         if spec is None:
             raise ValueError(f"Unknown published LoRA model: {name}")
@@ -1151,6 +1155,26 @@ class ModelLibrary:
                 or (isinstance(hc, dict) and hc.get("adapter_sha256")
                     and hc.get("adapter_sha256") != pins["adapter_model.safetensors"])):
             raise ValueError(f"Candidate LoRA checkpoint identity mismatch: {name}")
+
+        resolved_backend = device_mod.resolve_inference_backend(
+            self.args.device, getattr(self.args, "backend", "torch")
+        )
+        if resolved_backend == "mlx" and spec.get("prompt_mode") == "native":
+            with self._lock:
+                if not self.configured:
+                    native.configure(self.args)
+                    self.configured = True
+                tok, m, _ = native.local_model(
+                    Path(self.args.base),
+                    ckpt_dir,
+                    self.args.device,
+                    backend="mlx",
+                )
+                self.mlx_lora_tokenizers[name] = tok
+                self.mlx_lora_models[name] = m
+                self._loaded_lora_pins[name] = pin
+                self._lora_specs[name] = dict(spec)
+            return
 
         with self._lock:
             if not self.configured:
@@ -1187,7 +1211,7 @@ class ModelLibrary:
             self.load_teacher()
         neural = [name for name in names if name != "teacher"]
         with self._lock:
-            lora_known = set(self.lora_candidates) | set(self.lora_heads)
+            lora_known = set(self.lora_candidates) | set(self.lora_heads) | set(self.mlx_lora_models)
         lora_names = [name for name in neural if name in lora_known]
         head_names = [name for name in neural if name not in lora_known]
         if head_names:
@@ -1204,10 +1228,15 @@ class ModelLibrary:
             teacher = self.teacher
             tokenizer, model = self.tokenizer, self.model
             heads = {name: self.heads.get(name) for name, _ in requests
-                     if name != "teacher" and name not in self.lora_heads}
+                     if name != "teacher" and name not in self.lora_heads and name not in self.mlx_lora_models}
             lora_heads = {name: self.lora_heads.get(name) for name, _ in requests if name in self.lora_heads}
+            mlx_lora = {
+                name: (self.mlx_lora_tokenizers.get(name), self.mlx_lora_models.get(name))
+                for name, _ in requests
+                if name in self.mlx_lora_models
+            }
             lora_adapters = {name: self._lora_adapter_names.get(name) for name in lora_heads}
-            lora_specs = {name: self._lora_specs.get(name) for name in lora_heads}
+            lora_specs = {name: self._lora_specs.get(name) for name in set(lora_heads) | set(mlx_lora)}
             lora_tok, lora_model = self.lora_tokenizer, self.lora_model
             device = self.args.device
         for name, game in requests:
@@ -1217,6 +1246,11 @@ class ModelLibrary:
                 started = time.perf_counter()
                 values = teacher.values(game.state)
                 results[name] = dict(action_values=values, decision_ms=(time.perf_counter() - started) * 1000)
+            elif name in mlx_lora:
+                mlx_tok, mlx_m = mlx_lora[name]
+                if mlx_tok is None or mlx_m is None or lora_specs.get(name) is None:
+                    raise RuntimeError(f"LoRA model has not been loaded: {name}")
+                lora_requests.append((name, game))
             elif name in lora_heads:
                 if lora_heads.get(name) is None or lora_model is None or lora_tok is None or lora_specs.get(name) is None:
                     raise RuntimeError(f"LoRA model has not been loaded: {name}")
@@ -1260,28 +1294,35 @@ class ModelLibrary:
                     canon_valid = [d for d in DIRECTIONS if inverse_action(d, tid) in orig_set]
                     row = {"board": canon_board, "valid_moves": canon_valid}
                     prompt_mode = spec["prompt_mode"]
-                    if prompt_mode == "native":
-                        enc = native.record(lora_tok, lora_model, row)
-                    elif prompt_mode == "rowcol_pause4":
-                        if pause_enc is None:
-                            from kev2048_release.head_capacity.aux_rowcol_ablation import encode_rowcol_pause
-                            pause_enc = encode_rowcol_pause
-                        enc = pause_enc(lora_tok, lora_model, row, n_pause=int(spec["n_pause"]))
-                    elif prompt_mode == "rowcol_prethink4":
-                        if prethink_enc is None:
-                            from kev2048_release.head_capacity.aux_prethink_r2 import encode_rowcol_prethink
-                            prethink_enc = encode_rowcol_prethink
-                        enc = prethink_enc(lora_tok, lora_model, row, n_think=int(spec["n_think"]))
+                    if name in mlx_lora:
+                        mlx_tok, mlx_m = mlx_lora[name]
+                        enc = native.record(mlx_tok, mlx_m, row)
+                        started = time.perf_counter()
+                        probs = mlx_m.probs(enc)[0].float().cpu().tolist()
+                        elapsed_ms = (time.perf_counter() - started) * 1000
                     else:
-                        raise ValueError(f"Unsupported LoRA prompt_mode: {prompt_mode!r}")
+                        if prompt_mode == "native":
+                            enc = native.record(lora_tok, lora_model, row)
+                        elif prompt_mode == "rowcol_pause4":
+                            if pause_enc is None:
+                                from kev2048_release.head_capacity.aux_rowcol_ablation import encode_rowcol_pause
+                                pause_enc = encode_rowcol_pause
+                            enc = pause_enc(lora_tok, lora_model, row, n_pause=int(spec["n_pause"]))
+                        elif prompt_mode == "rowcol_prethink4":
+                            if prethink_enc is None:
+                                from kev2048_release.head_capacity.aux_prethink_r2 import encode_rowcol_prethink
+                                prethink_enc = encode_rowcol_prethink
+                            enc = prethink_enc(lora_tok, lora_model, row, n_think=int(spec["n_think"]))
+                        else:
+                            raise ValueError(f"Unsupported LoRA prompt_mode: {prompt_mode!r}")
 
-                    lora_model.lm.set_adapter(lora_adapters[name])
-                    device_mod.sync(device)
-                    started = time.perf_counter()
-                    (features,) = fit.encoded_features(lora_model, [enc])
-                    probs = lora_heads[name](*features).float().softmax(-1).cpu().tolist()
-                    device_mod.sync(device)
-                    elapsed_ms = (time.perf_counter() - started) * 1000
+                        lora_model.lm.set_adapter(lora_adapters[name])
+                        device_mod.sync(device)
+                        started = time.perf_counter()
+                        (features,) = fit.encoded_features(lora_model, [enc])
+                        probs = lora_heads[name](*features).float().softmax(-1).cpu().tolist()
+                        device_mod.sync(device)
+                        elapsed_ms = (time.perf_counter() - started) * 1000
                     raw_map = {inverse_action(cd, tid): float(p) for cd, p in zip(canon_valid, probs, strict=True)}
                     ordered = {d: raw_map[d] for d in orig_options}
                     results[name] = dict(probabilities=ordered, decision_ms=elapsed_ms)

@@ -1,5 +1,6 @@
 import importlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -458,11 +459,134 @@ class AppleSiliconTests(unittest.TestCase):
             default_args = mod.build_arg_parser().parse_args(["--out", "runs/tmp"])
             self.assertEqual(default_args.device, "cuda")
             self.assertTrue(default_args.teacher_dir.endswith("teacher-build-v2"))
+            self.assertFalse(default_args.amp_bf16)
+            if mod is not rl_replication_150:
+                self.assertEqual(default_args.grad_checkpointing, "auto")
             mps_args = mod.build_arg_parser().parse_args(
                 ["--out", "runs/tmp", "--device", "mps", "--teacher-dir", ".cache/teacher-build-mac"]
             )
             self.assertEqual(mps_args.device, "mps")
             self.assertEqual(mps_args.teacher_dir, ".cache/teacher-build-mac")
+
+    def test_apple_silicon_autocast_grad_ckpt_single_pass_and_workbench_mlx(self):
+        import argparse
+        import contextlib
+        from kev2048_release import native
+        from kev2048_release.game import Game
+
+        self.assertIsInstance(device_mod.autocast_context("cpu", amp_bf16=False), contextlib.nullcontext)
+        with self.assertRaises(ValueError):
+            device_mod.autocast_context("cpu", amp_bf16=True)
+        ctx = device_mod.autocast_context("mps", amp_bf16=True)
+        self.assertEqual(ctx.fast_dtype, torch.bfloat16)
+
+        self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+        self.assertTrue(device_mod.should_use_grad_checkpointing("mps", "on", 4))
+        self.assertFalse(device_mod.should_use_grad_checkpointing("mps", "off", 16))
+        with patch.object(torch.mps, "recommended_max_memory", return_value=24 * 1024**3, create=True):
+            self.assertFalse(device_mod.should_use_grad_checkpointing("mps", "auto", 8))
+            self.assertTrue(device_mod.should_use_grad_checkpointing("mps", "auto", 16))
+        with patch.object(torch.mps, "recommended_max_memory", return_value=8 * 1024**3, create=True):
+            self.assertTrue(device_mod.should_use_grad_checkpointing("mps", "auto", 8))
+
+        self.assertEqual(device_mod.max_safe_microbatch("mps", gradient_checkpointing=False), 8)
+        self.assertEqual(device_mod.max_safe_microbatch("mps", gradient_checkpointing=True), 16)
+        self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
+
+        # Single-pass helper uses _rows_hidden directly instead of 2-pass probs()
+        class FakeSinglePassModel:
+            def encode(self, tok, rec):
+                return {
+                    "ids": [1, 2, 3, 4],
+                    "seg": [0, 1, 1, 1],
+                    "pos": [0, 1, 2, 3],
+                    "decide_idx": [3],
+                    "opt_idx": [[1, 2]],
+                }
+
+            def _rows_hidden(self, layouts):
+                self.last_layouts = layouts
+                return [torch.zeros((len(layouts[0][0]), 4), dtype=torch.float32)]
+
+            def head(self, h_d, h_k):
+                return torch.tensor([0.0, math.log(3.0)], dtype=torch.float32)
+
+        fake_m = FakeSinglePassModel()
+        p = native._single_board_probs(None, fake_m, {"board": [[2, 0, 0, 0]] * 4, "valid_moves": ["up", "left"]})
+        self.assertEqual(len(fake_m.last_layouts), 1)
+        self.assertAlmostEqual(float(p[0]), 0.25, places=5)
+        self.assertAlmostEqual(float(p[1]), 0.75, places=5)
+
+        # Workbench ModelLibrary MLX LoRA dispatch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "qwen-base"
+            ckpt = root / "official-kev"
+            runs = root / "runs"
+            run_dir = runs / "p15-rl-v3-fork-guardrail-20261204"
+            v3_ckpt = run_dir / "checkpoints" / "iter-004"
+            for d in (base, ckpt, v3_ckpt):
+                d.mkdir(parents=True)
+
+            (base / "model.safetensors-00001-of-00001.safetensors").write_bytes(b"base")
+            for name, content in (("config.json", b"cfg"), ("tokenizer.json", b"tok"), ("tokenizer_config.json", b"tcfg")):
+                (base / name).write_bytes(content)
+            for name in ("head.pt", *FILES):
+                (ckpt / name).write_bytes(name.encode("utf-8"))
+
+            (run_dir / "audit.json").write_text(json.dumps({"passed": True, "final_test_seeds_used": 0}), encoding="utf-8")
+            torch.save(
+                {"base": str(base), "weights": "lora", "head_dim": 256, "temperature": 1.0, "head": {}, "extra": {}},
+                v3_ckpt / "head.pt",
+            )
+            (v3_ckpt / "adapter_model.safetensors").write_bytes(b"v3-adapter")
+            for name, content in (("adapter_config.json", b"ac"), ("tokenizer.json", b"tj"), ("tokenizer_config.json", b"tc")):
+                (v3_ckpt / name).write_bytes(content)
+            hashes = {name: digest(v3_ckpt / name) for name in ("head.pt", *FILES)}
+            (run_dir / "checkpoints" / "manifest.json").write_text(
+                json.dumps({"checkpoints": {"iter-004": {"hashes": hashes}}}),
+                encoding="utf-8",
+            )
+            (run_dir / "rep150-summary.json").write_text(
+                json.dumps({"stats": {"V3_iter-004": {"n_games": 150, "mean_score": 4821.52}}, "cohorts": {}}),
+                encoding="utf-8",
+            )
+
+            base_pins = {
+                "model.safetensors": digest(base / "model.safetensors-00001-of-00001.safetensors"),
+                "config.json": digest(base / "config.json"),
+                "tokenizer.json": digest(base / "tokenizer.json"),
+                "tokenizer_config.json": digest(base / "tokenizer_config.json"),
+            }
+            fake_ckpt_pins = {
+                "adapter_config.json": hashes["adapter_config.json"],
+                "tokenizer.json": hashes["tokenizer.json"],
+                "tokenizer_config.json": hashes["tokenizer_config.json"],
+            }
+
+            class FakeMLXModel:
+                def probs(self, enc):
+                    n = len(enc["valid_moves"])
+                    return [torch.full((n,), 1.0 / n, dtype=torch.float32)]
+
+            def fake_local_model(b, p, dev, *, backend="torch"):
+                self.assertEqual(backend, "mlx")
+                return "tok", FakeMLXModel(), None
+
+            with patch.dict(play_models.BASE_PINS, base_pins, clear=True), \
+                 patch.dict(play_models.CHECKPOINT_PINS, fake_ckpt_pins):
+                lib = play_models.ModelLibrary(
+                    argparse.Namespace(base=base, checkpoint=ckpt, device="mps", backend="auto", teacher_preparation=None),
+                    runs,
+                )
+                with patch.object(device_mod, "resolve_inference_backend", return_value="mlx"), \
+                     patch.object(native, "configure"), \
+                     patch.object(native, "local_model", side_effect=fake_local_model), \
+                     patch.object(native, "record", side_effect=lambda t, m, r: r):
+                    decide_fn = lib.load(["v3-fork-guardrail-iter4"])
+                    res = decide_fn([("v3-fork-guardrail-iter4", Game.seeded(202618))])
+                self.assertIn("v3-fork-guardrail-iter4", lib.mlx_lora_models)
+                self.assertAlmostEqual(sum(res["v3-fork-guardrail-iter4"]["probabilities"].values()), 1.0, places=5)
 
 
 if __name__ == "__main__":

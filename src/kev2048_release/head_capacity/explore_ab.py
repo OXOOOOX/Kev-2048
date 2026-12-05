@@ -223,6 +223,7 @@ def _play_arm_over_seeds_ab(
     infer_batch_size: int = INFER_BATCH_GAMEPLAY,
     merge_for_inference: bool = True,
     device: str = "cuda",
+    amp_bf16: bool = False,
     watch: HeadCapacityWatch | None = None,
 ) -> list[dict[str, Any]]:
     """Run resumable lockstep-batched FP32 gameplay across seeds with optional D4 BL canonicalization."""
@@ -337,12 +338,13 @@ def _play_arm_over_seeds_ab(
                 try:
                     if canonical_bl:
                         preds = predict_canonical_bl_batch(
-                            reloaded, boards, opts_list, batch_size=infer_batch_size
+                            reloaded, boards, opts_list, batch_size=infer_batch_size, amp_bf16=amp_bf16
                         )
                     else:
                         preds = reloaded.predict_rows(
                             [{"board": b, "valid_moves": o} for b, o in zip(boards, opts_list, strict=True)],
                             batch_size=infer_batch_size,
+                            amp_bf16=amp_bf16,
                         )
                     device_mod.sync(device)
                     batch_dt = time.perf_counter() - t_i0

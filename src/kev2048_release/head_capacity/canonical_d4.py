@@ -151,6 +151,7 @@ def predict_canonical_bl_batch(
     valid_moves_list: list[list[str]],
     *,
     batch_size: int = 30,
+    amp_bf16: bool = False,
 ) -> list[dict[str, Any]]:
     """Run single-forward-pass (0 search) inference on BL-canonicalized boards and inverse-map to original moves."""
     if len(boards) != len(valid_moves_list):
@@ -167,7 +168,7 @@ def predict_canonical_bl_batch(
         canon_rows.append({"board": canon_board, "valid_moves": canon_valid})
         meta_list.append((tid, list(orig_valid), canon_valid))
 
-    raw_preds = reloaded.predict_rows(canon_rows, batch_size=batch_size)
+    raw_preds = reloaded.predict_rows(canon_rows, batch_size=batch_size, amp_bf16=amp_bf16)
     results: list[dict[str, Any]] = []
     for pred, (tid, orig_valid, canon_valid) in zip(raw_preds, meta_list, strict=True):
         canon_probs = list(pred["probabilities"])

@@ -486,41 +486,49 @@ class ReloadedArmModel:
         self.ckpt_meta = ckpt_meta
 
     @torch.no_grad()
-    def predict_rows(self, rows: list[dict], batch_size: int = 8, return_components: bool = False) -> list[dict]:
+    def predict_rows(
+        self,
+        rows: list[dict],
+        batch_size: int = 8,
+        return_components: bool = False,
+        amp_bf16: bool = False,
+    ) -> list[dict]:
         from .. import round21_lora_fit as fit
 
         encoded = [native.record(self.tok, self.model, r) for r in rows]
+        dev = next(self.model.parameters()).device.type
         results = []
-        for start in range(0, len(rows), batch_size):
-            chunk_rows = rows[start : start + batch_size]
-            chunk_enc = encoded[start : start + batch_size]
-            if self.arm == "H1":
-                assert self.h1_head is not None
-                hidden_list, dec_idx, opt_idx = live_full_hidden(self.model, chunk_enc)
-                h_pad, lengths = pad_hidden_batch(hidden_list)
-                final_z, base_z, res_z = self.h1_head.forward_components(h_pad, lengths, dec_idx, opt_idx)
-                for row, z, bz, rz in zip(chunk_rows, final_z, base_z, res_z, strict=True):
-                    probs = z.float().softmax(-1).cpu().tolist()
-                    pred = row["valid_moves"][max(range(len(probs)), key=probs.__getitem__)]
-                    rec = {
-                        "predicted": pred,
-                        "probabilities": probs,
-                        "logits": z.float().cpu().tolist(),
-                    }
-                    if return_components:
-                        rec["base_logits"] = bz.float().cpu().tolist()
-                        rec["residual_logits"] = rz.float().cpu().tolist()
-                    results.append(rec)
-            else:
-                logits = fit.live_logits(self.model, chunk_enc)
-                for row, z in zip(chunk_rows, logits, strict=True):
-                    probs = z.float().softmax(-1).cpu().tolist()
-                    pred = row["valid_moves"][max(range(len(probs)), key=probs.__getitem__)]
-                    results.append({
-                        "predicted": pred,
-                        "probabilities": probs,
-                        "logits": z.float().cpu().tolist(),
-                    })
+        with device_mod.autocast_context(dev, amp_bf16=amp_bf16):
+            for start in range(0, len(rows), batch_size):
+                chunk_rows = rows[start : start + batch_size]
+                chunk_enc = encoded[start : start + batch_size]
+                if self.arm == "H1":
+                    assert self.h1_head is not None
+                    hidden_list, dec_idx, opt_idx = live_full_hidden(self.model, chunk_enc)
+                    h_pad, lengths = pad_hidden_batch(hidden_list)
+                    final_z, base_z, res_z = self.h1_head.forward_components(h_pad, lengths, dec_idx, opt_idx)
+                    for row, z, bz, rz in zip(chunk_rows, final_z, base_z, res_z, strict=True):
+                        probs = z.float().softmax(-1).cpu().tolist()
+                        pred = row["valid_moves"][max(range(len(probs)), key=probs.__getitem__)]
+                        rec = {
+                            "predicted": pred,
+                            "probabilities": probs,
+                            "logits": z.float().cpu().tolist(),
+                        }
+                        if return_components:
+                            rec["base_logits"] = bz.float().cpu().tolist()
+                            rec["residual_logits"] = rz.float().cpu().tolist()
+                        results.append(rec)
+                else:
+                    logits = fit.live_logits(self.model, chunk_enc)
+                    for row, z in zip(chunk_rows, logits, strict=True):
+                        probs = z.float().softmax(-1).cpu().tolist()
+                        pred = row["valid_moves"][max(range(len(probs)), key=probs.__getitem__)]
+                        results.append({
+                            "predicted": pred,
+                            "probabilities": probs,
+                            "logits": z.float().cpu().tolist(),
+                        })
         return results
 
     def close(self):

@@ -6,6 +6,7 @@ commands such as ``verify-data`` continue to run without ML dependencies.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import os
@@ -235,6 +236,47 @@ def configure_runtime(device: str, threads: int, seed: int = 96729100) -> dict:
         "deterministic": True,
         "deterministic_warn_only": warn_only,
     }
+
+
+def autocast_context(device: str, *, amp_bf16: bool = False):
+    """Return a BF16 autocast context for CUDA/MPS when enabled, or a no-op context."""
+    if not amp_bf16:
+        return contextlib.nullcontext()
+    device = normalize_device(device)
+    if device == "cpu":
+        raise ValueError("BF16 autocast requires cuda or mps")
+    import torch
+
+    return torch.autocast(device_type=device, dtype=torch.bfloat16)
+
+
+def should_use_grad_checkpointing(device: str, mode: str = "auto", microbatch: int = 8) -> bool:
+    """Resolve whether gradient checkpointing should be enabled for the target device and microbatch."""
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(f"Unsupported gradient checkpointing mode {mode!r}; expected 'auto', 'on', or 'off'")
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    device = normalize_device(device)
+    if device != "mps":
+        return True
+    import torch
+
+    mps_mod = getattr(torch, "mps", None)
+    rec_mem_fn = getattr(mps_mod, "recommended_max_memory", None)
+    try:
+        rec_mem = int(rec_mem_fn()) if callable(rec_mem_fn) else 0
+    except Exception:
+        rec_mem = 0
+    return not (rec_mem >= 16 * (1024**3) and int(microbatch) <= 8)
+
+
+def max_safe_microbatch(device: str, *, gradient_checkpointing: bool) -> int:
+    """Return the upper microbatch cap avoiding unified memory swap on MPS without checkpointing."""
+    if normalize_device(device) == "mps" and not gradient_checkpointing:
+        return 8
+    return 16
 
 
 def resolve_inference_backend(device: str, backend: str = "torch") -> str:

@@ -387,6 +387,9 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
     seed_iso = verify_150_seed_isolation(cohorts_seeds)
 
     env_info = _collect_environment(device=device)
+    amp_bf16 = bool(getattr(args, "amp_bf16", False))
+    env_info["numeric_settings"]["autocast"] = amp_bf16
+    env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
     write(run_root / "environment.json", env_info)
     (run_root / "data").mkdir(parents=True, exist_ok=True)
     write(run_root / "data/manifest.json", {"schema_version": 1, "protocol_id": PROTOCOL_ID, **seed_iso})
@@ -399,9 +402,10 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             "device": device,
             "teacher_dir": str(teacher_dir),
             "short_trial": bool(args.short_trial),
-            "dtype": "float32",
+            "dtype": "bfloat16_amp" if amp_bf16 else "float32",
             "tf32": False,
-            "autocast": False,
+            "autocast": amp_bf16,
+            "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
             "deterministic_algorithms": True,
             "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
             "canonical_bl": True,
@@ -443,6 +447,7 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
             device=device,
+            amp_bf16=amp_bf16,
             watch=None,
         )
         progress.emit_data_collection(
@@ -467,6 +472,7 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
             device=device,
+            amp_bf16=amp_bf16,
             watch=None,
         )
         progress.emit_data_collection(
@@ -553,6 +559,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-trial", action="store_true")
     p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
     p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
+    p.add_argument("--amp-bf16", action="store_true", help="Enable BF16 autocast (keeps pointer readout FP32)")
     return p
 
 

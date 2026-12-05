@@ -168,7 +168,7 @@ def _base_digest(model):
     return result.hexdigest()
 
 
-def _unmerged(base, checkpoint, device="cuda"):
+def _unmerged(base, checkpoint, device="cuda", *, gradient_checkpointing: bool = True):
     from kev.checkpoint import Checkpoint, LoadOptions
     from safetensors.torch import load_file
 
@@ -188,10 +188,13 @@ def _unmerged(base, checkpoint, device="cuda"):
         raise ValueError("Trainable pointer does not exactly match its warm start")
     if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
         raise ValueError("Training weights must remain FP32 under autocast")
-    model.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.lm.config.use_cache = False
-    if not model.lm.is_gradient_checkpointing:
-        raise ValueError("Kev backbone did not enable gradient checkpointing")
+    if gradient_checkpointing:
+        model.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if not model.lm.is_gradient_checkpointing:
+            raise ValueError("Kev backbone did not enable gradient checkpointing")
+    else:
+        model.lm.gradient_checkpointing_disable()
     return tok, model, meta
 
 

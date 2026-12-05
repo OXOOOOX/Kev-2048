@@ -52,6 +52,14 @@ def record(tok,m,r):
     return m.encode(tok,validated)
 
 @torch.no_grad()
+def _single_board_probs(tok, m, row):
+    s, sp, qs = rows_of(record(tok, m, row))
+    q, = qs
+    (h,) = m._rows_hidden([(s + q["ids"], sp + q["pos"])])
+    return m.head(h[len(s) + q["decide"]], h[[len(s) + n for n in q["opts"]]]).float().softmax(-1).cpu()
+
+
+@torch.no_grad()
 def hidden(tok,m,rows):
     layouts=[];at=[]
     for r in rows:
@@ -258,7 +266,11 @@ def play(args):
             g=Game.seeded(seed)
             while g.turn<args.cap and (opts:=legal(g.state)):
                 before=nested(g.state)
-                p,=m.probs(record(tok,m,dict(board=before,valid_moves=opts)));p=p.cpu()
+                row=dict(board=before,valid_moves=opts)
+                if resolved_backend=="torch" and args.device=="mps":
+                    p=_single_board_probs(tok,m,row)
+                else:
+                    p,=m.probs(record(tok,m,row));p=p.cpu()
                 require(p.numel()==len(opts) and torch.isfinite(p).all(),"Invalid gameplay probability vector")
                 a=opts[int(p.argmax())];gain,spawn=g.step(a)
                 f.write(json.dumps(dict(seed=seed,turn=g.turn,before=before,after=nested(g.state),action=a,
