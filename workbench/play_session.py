@@ -79,6 +79,11 @@ class PlaySession:
         self._session = None
         self._tracks = {}
         self._revision = 0
+        self._play_round = 0
+        self._best_score = 0
+        self._best_tile = 0
+        self._best_model = None
+        self._best_seed = None
 
     @staticmethod
     def _model_catalog(models):
@@ -110,13 +115,21 @@ class PlaySession:
                     self._publish()
 
     def _state(self):
-        return deepcopy(dict(revision=self._revision, models=list(self._models.values()),
+        return deepcopy(dict(revision=self._revision, models=list(self._models.values()), supports_rotation=True,
                              modes=list(PLAY_MODES), can_continue_endless=bool(self._continuation_models()),
+                             play_stats=dict(
+                                 round=self._play_round,
+                                 best_score=self._best_score,
+                                 best_tile=self._best_tile,
+                                 best_model=self._best_model,
+                                 best_seed=self._best_seed,
+                             ),
                              session=self._session))
 
     def _continuation_models(self):
         session = self._session
         if (not session or session["active"] or session["status"] != "completed"
+                or session.get("rotation", {}).get("active")
                 or session.get("mode", "classic") != "classic"
                 or any(track.view["status"] not in REPLAY_STOPS for track in self._tracks.values())):
             return ()
@@ -162,13 +175,18 @@ class PlaySession:
             return dict(id=identifier, turn=turn, games=deepcopy(games))
 
     def start(self, body):
-        if not isinstance(body, dict) or set(body) - {"models", "seed", "mode", "cap"}:
+        if not isinstance(body, dict) or set(body) - {"models", "seed", "mode", "cap", "rotation"}:
             raise PlayRequestError("新开对局参数无效。")
+        rotate = body.get("rotation", False)
+        if type(rotate) is not bool:
+            raise PlayRequestError("车轮战设置无效。")
         models = body.get("models")
-        if (not isinstance(models, list) or not 1 <= len(models) <= MAX_MODELS
+        if (not isinstance(models, list) or not models
                 or any(not isinstance(key, str) for key in models)
                 or len(set(models)) != len(models)):
-            raise PlayRequestError(f"请选择 1 至 {MAX_MODELS} 个不同的可用模型。")
+            raise PlayRequestError("请至少选择一个模型，名单中不能重复。")
+        if not rotate and len(models) > MAX_MODELS:
+            raise PlayRequestError(f"同时开局最多可选 {MAX_MODELS} 个模型。")
         mode = body.get("mode", "classic")
         if mode not in PLAY_MODES:
             raise PlayRequestError("请选择经典模式或无尽模式。")
@@ -184,16 +202,42 @@ class PlaySession:
         self._refresh_catalog()
         with self._condition:
             if any(key not in self._models for key in models):
-                raise PlayRequestError(f"请选择 1 至 {MAX_MODELS} 个不同的可用模型。")
+                raise PlayRequestError("所选模型已不在可用清单中。")
+            if self._session and self._session.get("rotation", {}).get("active"):
+                raise PlayRequestError("请先结束当前车轮战。", 409)
             if self._session is not None and self._session["active"]:
                 raise PlayRequestError("当前对局还在进行。", 409)
-            tracks = {}
-            for key in models:
-                model = self._models[key]
-                game = Game.seeded(seed)
-                view = dict(model=key, name=model["name"], kind=model["kind"], status="loading", **_position(game))
-                tracks[key] = _Track(game, view, [dict(view, status="ready")])
-            return self._launch(seed, mode, cap, tracks)
+            rotation = dict(models=models.copy(), index=0, active=True) if rotate else None
+            return self._new_game(models[:1] if rotate else models, seed, mode, cap, rotation)
+
+    def _new_game(self, models, seed, mode, cap, rotation):
+        tracks = {}
+        for key in models:
+            model = self._models[key]
+            game = Game.seeded(seed)
+            view = dict(model=key, name=model["name"], kind=model["kind"], status="loading", **_position(game))
+            tracks[key] = _Track(game, view, [dict(view, status="ready")])
+        return self._launch(seed, mode, cap, tracks, rotation=rotation)
+
+    def next_rotation(self, body):
+        """Advance the displayed final board once, even if two viewers finish together."""
+        self._refresh_catalog()
+        with self._condition:
+            previous = self._command_session(body)
+            rotation = previous.get("rotation")
+            if (not rotation or not rotation["active"] or previous["active"]
+                    or previous["status"] != "completed"):
+                raise PlayRequestError("当前车轮战无法换人。", 409)
+            roster = rotation["models"]
+            index = (rotation["index"] + 1) % len(roster)
+            key = roster[index]
+            if key not in self._models:
+                rotation["active"] = False
+                previous["message"] = f"下一位模型 {key} 已不可用，车轮战已结束。"
+                self._publish()
+                raise PlayRequestError(previous["message"], 409)
+            return self._new_game([key], secrets.randbelow(MAX_SEED + 1), previous["mode"],
+                                  previous["cap"], dict(rotation, index=index))
 
     def continue_endless(self, body):
         with self._condition:
@@ -209,14 +253,18 @@ class PlaySession:
                 # The former target or cap becomes an ordinary move in the extended recording.
                 frames[-1] = dict(frames[-1], status="running" if continuing else "terminal")
                 tracks[key] = _Track(old.game, view, frames)
-            return self._launch(previous["seed"], "endless", None, tracks)
+            return self._launch(previous["seed"], "endless", None, tracks, increment_round=False)
 
-    def _launch(self, seed, mode, cap, tracks):
+    def _launch(self, seed, mode, cap, tracks, *, rotation=None, increment_round=True):
         session = dict(id=uuid.uuid4().hex, seed=seed, mode=mode, cap=cap, status="loading", active=True,
                        saved=False, games=[track.view for track in tracks.values()])
-        # Both callers hold the condition. A failed thread launch leaves the previous game available.
+        if rotation is not None:
+            session["rotation"] = rotation
+        # Callers hold the condition. A failed thread launch leaves the previous game available.
         worker = threading.Thread(target=self._work, args=(session, tracks), daemon=True, name="instant-play")
         worker.start()
+        if increment_round:
+            self._play_round += 1
         self._session = session
         self._tracks = tracks
         self._publish()
@@ -225,10 +273,16 @@ class PlaySession:
     def stop(self, body):
         with self._condition:
             session = self._command_session(body)
-            if not session["active"]:
+            rotation = session.get("rotation")
+            rotating = rotation is not None and rotation["active"]
+            if not session["active"] and not rotating:
                 raise PlayRequestError("指定对局已结束。", 409)
-            if session["status"] != "stopping" and any(game["status"] in PLAYING for game in session["games"]):
+            if rotating:
+                rotation["active"] = False
+            stopping = session["status"] != "stopping" and any(game["status"] in PLAYING for game in session["games"])
+            if stopping:
                 session["status"] = "stopping"
+            if rotating or stopping:
                 self._publish()
             return self._state()
 
@@ -323,6 +377,11 @@ class PlaySession:
         game = track.game
         before = track.frames[-1]["board"]
         gained, spawn = game.step(action)
+        if game.score > self._best_score:
+            self._best_score = game.score
+            self._best_tile = max(game.state)
+            self._best_model = track.view.get("name")
+            self._best_seed = session.get("seed")
         if session.get("mode") == "endless":
             final = None if legal(game.state) else "terminal"
         else:
@@ -371,6 +430,8 @@ class PlaySession:
 
     def _finish(self, session, status):
         session.update(active=False, status=status)
+        if status != "completed" and "rotation" in session:
+            session["rotation"]["active"] = False
         if status == "error":
             session["message"] = "即时游玩失败，请查看本机服务日志。"
         for game in session["games"]:

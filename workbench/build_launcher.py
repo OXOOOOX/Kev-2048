@@ -1,13 +1,26 @@
 """Bundle monitoring, local replay and live inference as one browser workspace."""
+import base64
 from pathlib import Path
 
 if __package__:
-    from .build_tile_materials import BUNDLE_END, BUNDLE_START, material_styles, refresh_workbench_styles
+    from .build_tile_materials import BUNDLE_END, BUNDLE_START, material_styles, refresh_block, refresh_workbench_styles
 else:
-    from build_tile_materials import BUNDLE_END, BUNDLE_START, material_styles, refresh_workbench_styles
+    from build_tile_materials import BUNDLE_END, BUNDLE_START, material_styles, refresh_block, refresh_workbench_styles
 
 HERE = Path(__file__).resolve().parent
 LAUNCH = HERE / "launcher"
+
+
+def refresh_broadcast_audio():
+    page = HERE / "replay.html"
+    for element, filename in (("broadcast-music-data", "tile-hop.ogg"),
+                              ("broadcast-effects-data", "broadcast-cues.ogg")):
+        encoded = base64.b64encode((LAUNCH / filename).read_bytes()).decode("ascii")
+        refresh_block(page, f'<script type="text/plain" id="{element}">', "</script>", encoded)
+    engine = (LAUNCH / "broadcast-audio.js").read_text(encoding="utf-8").strip()
+    refresh_block(page, '<script id="broadcast-audio-engine">', "</script>", engine)
+
+
 base = (LAUNCH / "replay-template.html").read_text(encoding="utf-8")
 parser = (LAUNCH / "parser.js").read_text(encoding="utf-8")
 runs = (LAUNCH / "runs.js").read_text(encoding="utf-8")
@@ -23,6 +36,7 @@ if any(base.count(key) != 1 for key in ("/* TRACE_PARSER */", "/* REPLAY_APP */"
 base = (base.replace("/* TRACE_PARSER */", parser + "\n" + runs)
             .replace("/* REPLAY_APP */", app.replace("/* SHARED_MOTION */", motion)))
 refresh_workbench_styles()
+refresh_broadcast_audio()
 css = (LAUNCH / "controls.css").read_text(encoding="utf-8")
 css += "\n" + "\n".join((BUNDLE_START, material_styles(motion=True), BUNDLE_END)) + "\n"
 js = (LAUNCH / "controls.js").read_text(encoding="utf-8")

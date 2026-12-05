@@ -24,6 +24,8 @@
 
 ## 训练控制台
 
+Windows 下双击仓库根目录的 `start-workbench.bat` 即可打开工作台。首次启动会选择空闲端口，并把实际监听的端口记在 `.local/workbench-port`。下次启动优先使用这个端口，被占用时会另选空闲端口、更新记录并打开新地址。需要指定端口时可运行 `.\start-workbench.bat --port 5915`。指定的端口被占用时，启动窗口会报告错误。
+
 打开控制台无需加载模型或 PyTorch。用 Python 3.12 或 3.13，从仓库根目录运行：
 
 ```powershell
@@ -66,6 +68,8 @@ python workbench/live.py --watch "整局开发评测:gameplay:runs/gameplay-dev-
 
 从同一本地服务切到「即时游玩」，勾选一个或多个可用模型，也可选已经通过校准的搜索老师。种子为空时会生成新种子。选中的策略各自从同一个种子开局，实时显示棋盘、分数、最新方向和决策数值。神经模型显示方向概率，搜索老师显示各合法方向的搜索评分。
 
+要让模型轮流上场，在「出场方式」选择「直播车轮战」，按出场顺序勾选模型，然后点「开始车轮战」。每次只有一个模型玩一盘。经典模式合出 2048 即可换人，无尽模式会继续玩到四个方向都走不动。保持即时游玩页或直播窗口打开，终局播完 10 秒后，下一位会用新的随机种子开局。最后一位打完后回到第一位。投屏会显示当前模型和下一位，倒计时期间可点「立即换人」，也可随时「结束车轮战」。
+
 模型卡片列出训练简述，以及最近一次实际整局评测的平均终局分、局数和批次。展开「各轮均分」可查看历史批次和复用记录。若有多批可合并的评测，还会显示按开局种子去重的累计均分。搜索老师单独标明校准批次。新训练发布可用权重或整局评测完成后，打开的即时游玩页会自动更新清单。
 
 对局的开局和每步决策会暂存在本机服务内存。推理可以暂停、继续或提前停止，时间轴可以逐步或连续回看当前对局，多个模型同步跳转到所选步数。对局结束后，点星标会把本次整组走法存入 `runs/instant-play/`，并自动列在「回看」的本机存档里。开下一局或重启本机服务会丢弃未星标的对局。
@@ -82,6 +86,7 @@ python workbench/test_training_boards.py
 python workbench/test_replay_library.py
 python workbench/test_watch_train.py
 python workbench/test_play_session.py
+python workbench/test_play_rotation_client.py
 node workbench/test_dashboard.cjs
 node workbench/test_runs.cjs
 ```

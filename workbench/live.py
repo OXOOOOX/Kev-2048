@@ -1,10 +1,12 @@
 """Local Kev 2048 workbench for training progress, replay and interactive play."""
 import argparse
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import socket
 import stat
 from datetime import datetime, timezone
 import sys
@@ -12,6 +14,7 @@ import threading
 import time
 import traceback
 import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
@@ -36,7 +39,8 @@ DEFAULT_SEED = 96652001
 DEFAULT_CAP = 40
 MAX_CAP = 120
 PLAY_COMMANDS = {'/play/start':'start', '/play/stop':'stop', '/play/pause':'pause',
-                 '/play/resume':'resume', '/play/save':'save', '/play/continue-endless':'continue_endless'}
+                 '/play/resume':'resume', '/play/save':'save', '/play/continue-endless':'continue_endless',
+                 '/play/rotation/next':'next_rotation'}
 HISTORICAL = '67df3e0789ccf361c27c21db6f20dbfbfe9330b0c7fbb01bf4b76c1a9c924822'
 RELEASED = 'f400bd12802b2b105ae45d6b03774a158a3db4fccff42413734ddca2e5c920b6'
 FINAL = {'terminal', 'cap', 'stopped', 'error'}
@@ -869,7 +873,18 @@ def channel_snapshot(server):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 12
+    allow_reuse_port = False
+    allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
+
+    def server_bind(self):
+        # Windows SO_REUSEADDR can give two listeners the same address.
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, port, live, index, watches=(), play=None, replays=None, training_root=None):
+        # TCPServer calls server_close() even when its initial bind fails.
+        self.closing = threading.Event()
         super().__init__(('127.0.0.1', port), Handler)
         self.live = live
         self.play = play
@@ -898,7 +913,6 @@ class Server(ThreadingHTTPServer):
         self.channel_sampled=0
         self.channel_state=None
         self.channel_message=b''
-        self.closing=threading.Event()
 
     def current_watches(self):
         if self.training_discovery is None:
@@ -1255,7 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reject('Expected application/json',415)
             return
         length = self.headers.get('Content-Length','')
-        if not length.isascii() or not length.isdigit() or len(length)>4 or not 1 <= int(length) <= 512:
+        limit = 8192 if self.path == '/play/start' else 512
+        if not length.isascii() or not length.isdigit() or len(length)>4 or not 1 <= int(length) <= limit:
             self.reject('Invalid request length',400)
             return
         try:
@@ -1280,7 +1295,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--port', type=int, help='Listen port (default 8765, 0 selects a free port)')
+    parser.add_argument('--port-file', type=Path,
+                        help='Save the listening port here and try it first when --port is omitted')
+    parser.add_argument('--open-browser', action='store_true', help='Open the workbench in the default browser')
     parser.add_argument('--base', type=Path, default=ROOT/'assets'/'qwen-base')
     parser.add_argument('--checkpoint', type=Path, default=ROOT/'assets'/'official-kev')
     parser.add_argument('--device', choices=('cpu','cuda'), default='cpu')
@@ -1341,10 +1359,54 @@ def main():
     app = Live(lambda: native_loader(args), args.out, profiles[sha], sha)
     serve(args,app,watches)
 
+def read_workbench_port(path):
+    try:
+        port = int(path.read_text(encoding='ascii').strip())
+    except (OSError, ValueError):
+        return 0
+    return port if 1 <= port <= 65535 else 0
+
+
+def save_workbench_port(path, port):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        temporary.write_text(f'{port}\n', encoding='ascii')
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def serve(args,app,watches,play=None):
-    with Server(args.port, app, HERE/'replay.html', watches, play=play, replays=ReplayLibrary(args.play_out),
-                training_root=ROOT/'runs') as server:
-        print(f'http://127.0.0.1:{server.server_port}', flush=True)
+    reuse_previous = args.port is None and args.port_file is not None
+    port = args.port
+    if port is None:
+        port = read_workbench_port(args.port_file) if reuse_previous else 8765
+
+    def listen(port):
+        return Server(port, app, HERE/'replay.html', watches, play=play,
+                      replays=ReplayLibrary(args.play_out), training_root=ROOT/'runs')
+
+    try:
+        server = listen(port)
+    except OSError as exc:
+        # Windows can report WSAEACCES for an exclusive or reserved port.
+        busy = exc.errno == errno.EADDRINUSE or getattr(exc, 'winerror', None) in (10013, 10048)
+        if not (reuse_previous and port and busy):
+            raise
+        print(f'Previous workbench port {port} is unavailable. Selecting a free port.', file=sys.stderr, flush=True)
+        server = listen(0)
+
+    with server:
+        if args.port_file is not None:
+            try:
+                save_workbench_port(args.port_file, server.server_port)
+            except OSError as exc:
+                print(f'Could not save the workbench port to {args.port_file}: {exc}', file=sys.stderr, flush=True)
+        url = f'http://127.0.0.1:{server.server_port}'
+        print(url, flush=True)
+        if args.open_browser:
+            threading.Thread(target=webbrowser.open_new_tab, args=(url,), daemon=True).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

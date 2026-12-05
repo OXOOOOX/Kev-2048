@@ -7,10 +7,11 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 
 from kev2048_release.training_progress import TrainingProgress
-from live import DIRS, Game, GameplayWatch, Live, PlaySession, Server, Watch, legal, nested, utc, MAX_WATCH_BYTES
+from live import DIRS, Game, GameplayWatch, Live, PlaySession, Server, Watch, legal, nested, serve, utc, MAX_WATCH_BYTES
 from replay_library import ReplayLibrary
 from run_discovery import RunDiscovery
 from training_boards import TRAINING_SCHEMA
@@ -54,6 +55,36 @@ def validate(addr, start, seed,cap):
             assert r['type']=='cap' and g.turn==cap and r==req(addr,'/state')[1]
             ev.close(); return check
     raise AssertionError('No final status')
+
+class LauncherPortTests(unittest.TestCase):
+    def test_restarts_reuse_the_last_bound_port_and_busy_fallback_is_remembered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            port_file = root / 'local' / 'workbench-port'
+            args = SimpleNamespace(port=None, port_file=port_file, play_out=root, open_browser=False)
+            with patch.object(Server, 'serve_forever', autospec=True) as loop:
+                def launch():
+                    serve(args, None, ())
+                    bound = loop.call_args.args[0].server_port
+                    self.assertEqual(int(port_file.read_text(encoding='ascii')), bound)
+                    return bound
+
+                first = launch()
+                self.assertEqual(launch(), first)
+                with Server(first, None, root / 'replay.html'):
+                    args.port = first
+                    with self.assertRaises(OSError):
+                        launch()
+                    self.assertEqual(int(port_file.read_text(encoding='ascii')), first)
+                    args.port = None
+                    fallback = launch()
+                    self.assertNotEqual(fallback, first)
+                self.assertEqual(launch(), fallback)
+                port_file.write_text('invalid', encoding='ascii')
+                self.assertGreater(launch(), 0)
+                args.port = first
+                self.assertEqual(launch(), first)
+
 
 class Tests(unittest.TestCase):
     def setUp(self):

@@ -88,8 +88,15 @@ class PlaySessionTests(unittest.TestCase):
 
         session = PlaySession(self.out, MODELS, load)
         initial = session.latest()
-        self.assertEqual(initial, dict(revision=0, session=None, models=MODELS, modes=["classic", "endless"],
-                                       can_continue_endless=False))
+        self.assertEqual(initial, dict(
+            revision=0,
+            session=None,
+            models=MODELS,
+            supports_rotation=True,
+            modes=["classic", "endless"],
+            can_continue_endless=False,
+            play_stats=dict(round=0, best_score=0, best_tile=0, best_model=None, best_seed=None),
+        ))
         self.assertEqual(loads, [])
         self.assertIsNone(session.pending(0, 0))
 
@@ -438,6 +445,8 @@ class PlaySessionTests(unittest.TestCase):
             {"models": ["teacher"], "mode": "endless", "cap": 100},
             {"models": ["teacher"], "mode": "classic", "cap": None},
             {"models": ["teacher"], "mode": "other"}, {"models": ["teacher"], "mode": {}},
+            {"models": ["teacher"], "rotation": "yes"}, {"models": [], "rotation": True},
+            {"models": ["teacher", "teacher"], "rotation": True},
             {"models": ["teacher"], "path": "forbidden"},
         ]:
             with self.subTest(body=body), self.assertRaises(PlayRequestError) as rejected:
@@ -458,6 +467,126 @@ class PlaySessionTests(unittest.TestCase):
         completed = self.wait_for(session, lambda play: not play["active"])["session"]
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(len(completed["games"]), MAX_MODELS)
+        rotation = session.start(dict(models=ids, rotation=True, seed=17, cap=1))["session"]
+        self.assertEqual(rotation["rotation"]["models"], ids)
+        self.assertEqual(len(rotation["games"]), 1)
+        self.wait_for(session, lambda s: not s["active"])
+        session.stop(dict(id=rotation["id"]))
+
+    def test_rotation_loads_one_policy_per_game_and_wraps_in_selection_order(self):
+        ids = ["teacher", "official", "other-head"]
+        loads = []
+
+        def load(names):
+            loads.append(names)
+            return decisions
+
+        play = PlaySession(self.out, MODELS, load)
+        state = play.start(dict(models=ids, rotation=True, seed=27, cap=2))
+        for turn, key in enumerate([*ids, ids[0]]):
+            session = state["session"]
+            self.assertEqual(session["rotation"], dict(models=ids, index=turn % len(ids), active=True))
+            self.assertEqual([(g["model"], g["turn"]) for g in session["games"]], [(key, 0)])
+            self.assertEqual((session["seed"], state["play_stats"]["round"]), (27 + turn, turn + 1))
+            ended = self.wait_for(play, lambda s: not s["active"])["session"]
+            self.assertEqual((ended["games"][0]["status"], ended["games"][0]["turn"]), ("cap", 2))
+            command = dict(id=session["id"])
+            if turn == 0:
+                self.assertTrue(play.save(command)["session"]["saved"])
+            if turn < len(ids):
+                with patch("play_session.secrets.randbelow", return_value=28 + turn):
+                    state = play.next_rotation(command)
+                with self.assertRaises(PlayRequestError):
+                    play.next_rotation(command)
+        self.assertEqual(loads, [(key,) for key in [*ids, ids[0]]])
+
+        with self.assertRaises(PlayRequestError):
+            play.start(dict(models=["official"]))
+        stopped = play.stop(command)["session"]
+        self.assertFalse(stopped["rotation"]["active"])
+        self.assertEqual(stopped["status"], "completed")
+        with self.assertRaises(PlayRequestError):
+            play.next_rotation(command)
+        play.start(dict(models=["official", "teacher"], cap=1))
+        self.assertEqual(len(self.wait_for(play, lambda s: not s["active"])["session"]["games"]), 2)
+
+    def test_rotation_handles_a_classic_win_and_missing_next_model(self):
+        opening = (1024, 1024, 16, 32, 16, 32, 64, 128, 256, 512, 16, 32, 64, 128, 256, 512)
+        catalog = MODELS
+        play = PlaySession(self.out, catalog, lambda _: decisions, refresh_models=lambda: catalog)
+        with patch.object(Game, "seeded", side_effect=lambda seed: Game(opening, random.Random(seed))):
+            play.start(dict(models=["official", "teacher"], rotation=True))
+            finished = self.wait_for(play, lambda s: not s["active"])
+            self.assertEqual(finished["session"]["games"][0]["status"], "target")
+            self.assertFalse(finished["can_continue_endless"])
+            next_game = play.next_rotation(dict(id=finished["session"]["id"]))["session"]
+            self.wait_for(play, lambda s: not s["active"])
+        catalog = MODELS[1:]
+        with self.assertRaisesRegex(PlayRequestError, "official"):
+            play.next_rotation(dict(id=next_game["id"]))
+        latest = play.latest()["session"]
+        self.assertFalse(latest["rotation"]["active"])
+        self.assertEqual(latest["id"], next_game["id"])
+
+    def test_paused_or_stopped_rotation_cannot_advance(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def decide(requests):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return decisions(requests)
+
+        play = PlaySession(self.out, MODELS, lambda _: decide)
+        first = play.start(dict(models=["teacher", "official"], rotation=True, mode="endless"))
+        command = dict(id=first["session"]["id"])
+        self.assertTrue(entered.wait(5))
+        play.pause(command)
+        with self.assertRaises(PlayRequestError):
+            play.next_rotation(command)
+        self.assertFalse(play.stop(command)["session"]["rotation"]["active"])
+        release.set()
+        self.assertEqual(self.wait_for(play, lambda s: not s["active"])["session"]["status"], "stopped")
+        with self.assertRaises(PlayRequestError):
+            play.next_rotation(command)
+
+    def test_endless_rotation_plays_past_2048_until_dead_then_advances_only_once(self):
+        opening = (1024, 1024, 1024, 1024, 16, 32, 64, 128, 256, 512, 16, 32, 64, 128, 256, 512)
+        loads = []
+
+        def load(ids):
+            loads.append(ids)
+            return decisions
+
+        play = PlaySession(self.out, MODELS, load)
+        with patch.object(Game, "seeded", side_effect=lambda seed: Game(opening, random.Random(seed))):
+            first = play.start(dict(models=["teacher", "official"], rotation=True, mode="endless", seed=1))
+            command = dict(id=first["session"]["id"])
+            ended = self.wait_for(play, lambda s: not s["active"])["session"]
+            after_goal = play.frame(command["id"], 1)["games"][0]
+            self.assertEqual((after_goal["max_tile"], after_goal["status"]), (2048, "running"))
+            terminal, = ended["games"]
+            self.assertGreater(terminal["turn"], 1)
+            self.assertEqual(terminal["status"], "terminal")
+            self.assertFalse(legal(tuple(value for row in terminal["board"] for value in row)))
+            self.assertEqual(loads, [("teacher",)])
+
+            gate = threading.Barrier(2)
+
+            def next_from_viewer(_):
+                gate.wait(5)
+                try:
+                    return play.next_rotation(command)["session"]
+                except PlayRequestError as error:
+                    return error.code
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                replies = list(executor.map(next_from_viewer, range(2)))
+            self.assertEqual(replies.count(409), 1)
+            second, = (reply for reply in replies if isinstance(reply, dict))
+            self.assertEqual((second["mode"], second["cap"], second["games"][0]["model"]), ("endless", None, "official"))
+            self.wait_for(play, lambda s: not s["active"])
+            self.assertEqual(loads, [("teacher",), ("official",)])
 
     def test_failed_inference_preserves_only_committed_moves(self):
         def decide(requests):
@@ -478,6 +607,51 @@ class PlaySessionTests(unittest.TestCase):
             self.assertEqual((item["turn"], item["status"]), (1, "error"))
             _, trace = self.read_replay(start["session"]["id"], item["model"])
             self.assertEqual([(row["turn"], row["type"]) for row in trace], [(1, "move"), (1, "error")])
+
+    def test_play_stats_track_round_and_high_score(self):
+        opening = (1024, 1024, 1024, 1024, 16, 32, 64, 128, 256, 512, 16, 32, 64, 128, 256, 512)
+
+        def decide(requests):
+            result = {}
+            for key, game in requests:
+                moves = legal(game.state)
+                action = "right" if key == "teacher" and "right" in moves else "left" if "left" in moves else moves[0]
+                field = "action_values" if key == "teacher" else "probabilities"
+                result[key] = {field: {m: float(m == action) for m in moves}, "decision_ms": 0}
+            return result
+
+        play = PlaySession(self.out, MODELS, lambda _: decide)
+        self.assertEqual(
+            play.latest()["play_stats"],
+            {"round": 0, "best_score": 0, "best_tile": 0, "best_model": None, "best_seed": None},
+        )
+        with self.assertRaises(PlayRequestError):
+            play.start({"models": ["unknown"]})
+        self.assertEqual(play.latest()["play_stats"]["round"], 0)
+
+        with patch.object(Game, "seeded", side_effect=lambda seed: Game(opening, random.Random(seed))):
+            r1 = play.start(dict(models=["official", "teacher"], seed=11))
+            self.assertEqual(r1["play_stats"]["round"], 1)
+            done1 = self.wait_for(play, lambda s: not s["active"])
+            top1 = max(done1["session"]["games"], key=lambda g: g["score"])
+            self.assertEqual(done1["play_stats"]["round"], 1)
+            self.assertEqual(done1["play_stats"]["best_score"], top1["score"])
+            self.assertEqual(done1["play_stats"]["best_tile"], top1["max_tile"])
+            self.assertEqual(done1["play_stats"]["best_seed"], 11)
+            self.assertIsNotNone(done1["play_stats"]["best_model"])
+
+            play.continue_endless(dict(id=done1["session"]["id"]))
+            cont = self.wait_for(play, lambda s: not s["active"])
+            self.assertEqual(cont["play_stats"]["round"], 1)
+            self.assertGreater(cont["play_stats"]["best_score"], top1["score"])
+            peak_after_r1 = cont["play_stats"]["best_score"]
+
+        low = play.start(dict(models=["official"], seed=7, cap=1))
+        self.assertEqual(low["play_stats"]["round"], 2)
+        done2 = self.wait_for(play, lambda s: not s["active"])
+        self.assertEqual(done2["play_stats"]["round"], 2)
+        self.assertEqual(done2["play_stats"]["best_score"], peak_after_r1)
+        self.assertEqual(done2["play_stats"]["best_seed"], 11)
 
 
 if __name__ == "__main__":

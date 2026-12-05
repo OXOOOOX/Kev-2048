@@ -5,9 +5,9 @@ import argparse
 import unittest
 
 try:
-    from play_models import ModelLibrary, candidate_models
+    from play_models import ModelLibrary, candidate_models, lora_candidate_models
 except ModuleNotFoundError:  # Running unittest from the repository root.
-    from workbench.play_models import ModelLibrary, candidate_models
+    from workbench.play_models import ModelLibrary, candidate_models, lora_candidate_models
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,6 +95,55 @@ class PlayModelCatalogTests(unittest.TestCase):
         finally:
             library.candidates = old_candidates
         self.assertIn("onpolicy-4000-kl0", {item["id"] for item in advertised})
+
+    @unittest.skipUnless((RUNS / "rl-grpo-blind-20261127" / "audit.json").is_file(), "LoRA run evidence is not present")
+    def test_audited_lora_models_are_discovered_without_torch(self):
+        import sys
+        had_torch = "torch" in sys.modules
+        lora = lora_candidate_models(RUNS)
+        if not had_torch:
+            self.assertNotIn("torch", sys.modules)
+        expected = {
+            "rl-grpo-iter4": ("native", 150),
+            "rl-grpo-high-tile-iter1": ("native", 50),
+            "dagger-bl-r2": ("native", 150),
+            "rl-grpo-rowcol-iter1": ("rowcol_pause4", 50),
+            "rowcol-prethink-aux-r2": ("rowcol_prethink4", 50),
+            "pure-aux-r2": ("native", 50),
+        }
+        self.assertTrue(set(expected) <= set(lora))
+        for model_id, (prompt_mode, games) in expected.items():
+            spec = lora[model_id]
+            self.assertEqual(spec["kind"], "model")
+            self.assertEqual(spec["prompt_mode"], prompt_mode)
+            self.assertTrue(spec["canon_bl"])
+            self.assertTrue(spec["checkpoint"].joinpath("head.pt").is_file())
+            self.assertTrue(spec["checkpoint"].joinpath("adapter_model.safetensors").is_file())
+            self.assertIsNotNone(spec["evaluation"])
+            self.assertEqual(spec["evaluation"]["latest"]["games"], games)
+            self.assertGreater(spec["evaluation"]["latest"]["mean_score"], 2500.0)
+
+    @unittest.skipUnless(
+        (ROOT / "assets" / "qwen-base").is_dir() and (RUNS / "rl-grpo-blind-20261127" / "audit.json").is_file(),
+        "pinned assets or LoRA run evidence are not present",
+    )
+    def test_library_advertises_official_first_then_lora_and_preserves_loaded_lora(self):
+        args = argparse.Namespace(
+            base=ROOT / "assets" / "qwen-base",
+            checkpoint=ROOT / "assets" / "official-kev",
+            device="cpu",
+            teacher_preparation=None,
+        )
+        library = ModelLibrary(args, RUNS)
+        ids = [item["id"] for item in library.models]
+        self.assertEqual(ids[0], "official")
+        self.assertEqual(ids[1], "rl-grpo-iter4")
+        self.assertEqual(ids[2], "rl-grpo-high-tile-iter1")
+        for expected_id in ("dagger-bl-r2", "rl-grpo-rowcol-iter1", "rowcol-prethink-aux-r2", "pure-aux-r2", "onpolicy-4000-kl0", "teacher"):
+            self.assertIn(expected_id, ids)
+        library.lora_heads["rl-grpo-iter4"] = object()
+        advertised = library._public_models({}, library.teacher_spec, library._evaluations, lora_candidates={})
+        self.assertIn("rl-grpo-iter4", {item["id"] for item in advertised})
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from kev2048_release.assets import BASE_DIGEST, FILES, ORIGINAL_DIGESTS
 from kev2048_release.data import digest
 from kev2048_release.game import legal, nested
 from kev2048_release.artifacts import identity, load_plan
+from kev2048_release.head_capacity.canonical_d4 import DIRECTIONS, canonicalize_board_bl, inverse_action
 
 if __package__:
     from .wide_teacher import PlayTeacher
@@ -467,6 +468,252 @@ def candidate_models(runs):
     return _discover_candidates(runs)
 
 
+_LORA_MODEL_SPECS = (
+    {
+        "id": "rl-grpo-iter4",
+        "name": "RL-GRPO 冠军 · iter-004",
+        "run_name": "rl-grpo-blind-20261127",
+        "checkpoint_rel": "checkpoints/iter-004",
+        "hash_source": ("epochs", 4),
+        "prompt_mode": "native",
+        "n_pause": 0,
+        "n_think": 0,
+        "eval_source": ("rep150", "rl-iter4-rep150-20261129/replication-150-summary.json", "RL_GRPO_iter4",
+                        "rl-grpo-blind-20261127/blind50-summary.json", "iter-004"),
+        "training_summary": "从 DAgger-BL R2 出发的 4 轮纯盲棋在线 GRPO-PPO 冠军（全 24 层 LoRA，D4 底左规范化，零推理增量）。",
+    },
+    {
+        "id": "rl-grpo-high-tile-iter1",
+        "name": "RL-GRPO 高分冲榜 · iter-001",
+        "run_name": "rl-grpo-high-tile-20261129",
+        "checkpoint_rel": "checkpoints/iter-001",
+        "hash_source": ("epochs", 1),
+        "prompt_mode": "native",
+        "n_pause": 0,
+        "n_think": 0,
+        "eval_source": ("rl_blind50", "rl-grpo-high-tile-20261129/blind50-summary.json", "iter-001", 1),
+        "training_summary": "从 RL-GRPO iter-004 热启动并按 High-Tile 里程碑重塑奖励（第 1 轮，全 24 层 LoRA，D4 底左规范化）。",
+    },
+    {
+        "id": "dagger-bl-r2",
+        "name": "DAgger-BL R2 · 全24层LoRA",
+        "run_name": "dagger-bl-r2-20261126",
+        "checkpoint_rel": "trials/DAgger_BL_R2_Full24_1ep/checkpoints/epoch-001",
+        "hash_source": ("artifacts",),
+        "prompt_mode": "native",
+        "n_pause": 0,
+        "n_think": 0,
+        "eval_source": ("rep150", "rl-iter4-rep150-20261129/replication-150-summary.json", "DAgger_BL_R2",
+                        "dagger-bl-r2-20261126/confirm50-summary.json", "DAgger_BL_R2_Full24_1ep"),
+        "training_summary": "全 24 层 LoRA 在策略纠错 20,000 步微调（深度 3 教师标注，D4 底左规范化，纯单次前向）。",
+    },
+    {
+        "id": "rl-grpo-rowcol-iter1",
+        "name": "RL-GRPO 行列思考槽 · iter-001",
+        "run_name": "rl-grpo-rowcol-20261129",
+        "checkpoint_rel": "checkpoints/iter-001",
+        "hash_source": ("epochs", 1),
+        "prompt_mode": "rowcol_pause4",
+        "n_pause": 4,
+        "n_think": 0,
+        "eval_source": ("rl_blind50", "rl-grpo-rowcol-20261129/blind50-summary.json", "iter-001", 1),
+        "training_summary": "行列双视图 + 4 个思考槽，从 RowColPause R1 接续在线 GRPO-PPO（第 1 轮，全 24 层 LoRA）。",
+    },
+    {
+        "id": "rowcol-prethink-aux-r2",
+        "name": "行列前置思考+Aux · R2",
+        "run_name": "aux-prethink-r2-20261127",
+        "checkpoint_rel": "trials/RowColPreThinkAux_fromR2_1ep/checkpoints/epoch-001",
+        "hash_source": ("artifacts",),
+        "prompt_mode": "rowcol_prethink4",
+        "n_pause": 0,
+        "n_think": 4,
+        "eval_source": ("arm_stats", "aux-prethink-r2-20261127/blind-gameplay50-summary.json",
+                        "RowColPreThinkAux_fromR2_1ep", "50 粒开发盲测"),
+        "training_summary": "从 DAgger-BL R2 微调：行列双视图 + <opt> 前置 4 个 <think> 槽 + 训练期 Aux 世界模型头。",
+    },
+    {
+        "id": "pure-aux-r2",
+        "name": "纯 Aux 世界模型 · R2",
+        "run_name": "aux-prethink-r2-20261127",
+        "checkpoint_rel": "trials/PureAux_fromR2_1ep/checkpoints/epoch-001",
+        "hash_source": ("artifacts",),
+        "prompt_mode": "native",
+        "n_pause": 0,
+        "n_think": 0,
+        "eval_source": ("arm_stats", "aux-prethink-r2-20261127/blind-gameplay50-summary.json",
+                        "PureAux_fromR2_1ep", "50 粒开发盲测"),
+        "training_summary": "从 DAgger-BL R2 微调：保留原生提示词，仅在训练期外挂 Aux 世界模型头，零推理开销。",
+    },
+)
+
+
+def _read_epoch_row(epochs_path, iter_num):
+    try:
+        for line in Path(epochs_path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("iter") == iter_num:
+                return row
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _lora_checkpoint_pins(run_dir, entry):
+    source = entry["hash_source"]
+    if source[0] == "epochs":
+        row = _read_epoch_row(run_dir / "epochs.jsonl", source[1])
+        if not isinstance(row, dict):
+            return None
+        hashes = (row.get("ppo_stats") or {}).get("checkpoint_hashes")
+        return dict(hashes) if isinstance(hashes, dict) else None
+    if source[0] == "artifacts":
+        try:
+            doc = read_json(run_dir / "artifacts.sha256.json")
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        files_map = doc.get("files") if isinstance(doc.get("files"), dict) else {}
+        rel_prefix = entry["checkpoint_rel"].replace("\\", "/").rstrip("/")
+        pins = {}
+        for name in _REQUIRED_CHECKPOINT_FILES:
+            record = files_map.get(f"{rel_prefix}/{name}")
+            sha = record.get("sha256") if isinstance(record, dict) else None
+            if not isinstance(sha, str) or not SHA.fullmatch(sha):
+                return None
+            pins[name] = sha.lower()
+        return pins
+    return None
+
+
+def _eval_batch(label, games, mean_score):
+    if type(games) is not int or games <= 0 or not isinstance(mean_score, (int, float)):
+        return None
+    return {"label": label, "games": games, "mean_score": float(mean_score), "reused": False}
+
+
+def _lora_evaluation(runs, run_dir, entry):
+    spec = entry["eval_source"]
+    kind = spec[0]
+    if kind == "rep150":
+        rep_path, rep_arm, fb_path, fb_arm = runs / spec[1], spec[2], runs / spec[3], spec[4]
+        try:
+            doc = read_json(rep_path)
+            pooled = ((doc.get("pooled") or {}).get("stats") or {}).get(rep_arm) or {}
+            latest = _eval_batch("150 粒跨开发池复核", pooled.get("n_games"), pooled.get("mean_score"))
+            if latest is not None:
+                batches = []
+                cohort_labels = (("rl_blind50", "RL-Blind 50 粒"), ("blind50", "Blind 50 粒"), ("fresh50", "Fresh 50 粒"))
+                cohorts = doc.get("cohorts") or {}
+                for ckey, clabel in cohort_labels:
+                    cstats = ((cohorts.get(ckey) or {}).get("stats") or {}).get(rep_arm) or {}
+                    item = _eval_batch(clabel, cstats.get("n_games"), cstats.get("mean_score"))
+                    if item is not None:
+                        batches.append(item)
+                return {
+                    "latest": latest,
+                    "overall": {"games": latest["games"], "mean_score": latest["mean_score"]},
+                    "batches": batches or [latest],
+                }
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        try:
+            fb = read_json(fb_path)
+            stats_map = fb.get("stats") or fb.get("arm_stats") or {}
+            arm_data = stats_map.get(fb_arm) or {}
+            latest = _eval_batch("50 粒开发盲测", arm_data.get("n_games"), arm_data.get("mean_score"))
+            if latest is not None:
+                return {"latest": latest, "overall": {"games": latest["games"], "mean_score": latest["mean_score"]},
+                        "batches": [latest]}
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        return None
+    if kind == "rl_blind50":
+        bpath, arm_key, val_iter = runs / spec[1], spec[2], spec[3]
+        batches = []
+        try:
+            bdoc = read_json(bpath)
+            astat = (bdoc.get("stats") or {}).get(arm_key) or {}
+            main_batch = _eval_batch("50 粒独立盲测", astat.get("n_games"), astat.get("mean_score"))
+            if main_batch is not None:
+                batches.append(main_batch)
+        except (OSError, ValueError, json.JSONDecodeError):
+            main_batch = None
+        row = _read_epoch_row(run_dir / "epochs.jsonl", val_iter)
+        if isinstance(row, dict):
+            vstat = row.get("val_stats") or {}
+            vbatch = _eval_batch(f"第 {val_iter} 轮开发验证", vstat.get("n_games"), vstat.get("mean_score"))
+            if vbatch is not None:
+                batches.append(vbatch)
+        if main_batch is not None:
+            return {"latest": main_batch, "overall": {"games": main_batch["games"], "mean_score": main_batch["mean_score"]},
+                    "batches": batches}
+        return None
+    if kind == "arm_stats":
+        apath, arm_key, label = runs / spec[1], spec[2], spec[3]
+        try:
+            doc = read_json(apath)
+            astat = (doc.get("arm_stats") or {}).get(arm_key) or {}
+            batch = _eval_batch(label, astat.get("n_games"), astat.get("mean_score"))
+            if batch is not None:
+                return {"latest": batch, "overall": {"games": batch["games"], "mean_score": batch["mean_score"]},
+                        "batches": [batch]}
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return None
+
+
+def lora_candidate_models(runs):
+    """Return audited Full-24 LoRA (canonBL) models keyed by public id without importing torch."""
+
+    runs = Path(runs).resolve()
+    candidates = {}
+    for entry in _LORA_MODEL_SPECS:
+        run_dir = _resolve_inside(entry["run_name"], runs)
+        if run_dir is None or not run_dir.is_dir():
+            continue
+        try:
+            audit = read_json(run_dir / "audit.json")
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if audit.get("passed") is not True or audit.get("final_test_seeds_used") != 0:
+            continue
+        checkpoint = _resolve_inside(entry["checkpoint_rel"], run_dir)
+        if checkpoint is None or not checkpoint.is_dir():
+            continue
+        if not all((checkpoint / name).is_file() for name in _REQUIRED_CHECKPOINT_FILES):
+            continue
+        pins = _lora_checkpoint_pins(run_dir, entry)
+        if not isinstance(pins, dict) or set(pins) != _REQUIRED_CHECKPOINT_FILES:
+            continue
+        if (pins.get("adapter_config.json") != CHECKPOINT_PINS["adapter_config.json"]
+                or pins.get("tokenizer.json") != CHECKPOINT_PINS["tokenizer.json"]
+                or pins.get("tokenizer_config.json") != CHECKPOINT_PINS["tokenizer_config.json"]):
+            continue
+        if not SHA.fullmatch(str(pins.get("head.pt", ""))) or not SHA.fullmatch(str(pins.get("adapter_model.safetensors", ""))):
+            continue
+        if digest(checkpoint / "head.pt") != pins["head.pt"]:
+            continue
+        candidates[entry["id"]] = CandidateSpec({
+            "id": entry["id"],
+            "name": entry["name"],
+            "kind": "model",
+            "trial": checkpoint.parent,
+            "checkpoint": checkpoint,
+            "root": run_dir,
+            "prompt_mode": entry["prompt_mode"],
+            "n_pause": entry["n_pause"],
+            "n_think": entry["n_think"],
+            "canon_bl": True,
+            "checkpoint_files": pins,
+            "training_summary": entry["training_summary"],
+            "evaluation": _lora_evaluation(runs, run_dir, entry),
+        })
+    return candidates
+
+
 def _teacher_descriptor(runs, teacher_spec):
     if not teacher_spec:
         return None
@@ -544,12 +791,18 @@ class ModelLibrary:
         self.model, self.tokenizer, self.meta = None, None, None
         self.heads = {}
         self._loaded_head_pins = {}
+        self.lora_model, self.lora_tokenizer, self.lora_meta = None, None, None
+        self.lora_heads = {}
+        self._lora_adapter_names = {}
+        self._loaded_lora_pins = {}
+        self._lora_specs = {}
         self.teacher = None
         self._loaded_teacher_spec = None
         self.configured = False
         # PlaySession can compare snapshots by identity between publications.
         self.models = ()
         self.candidates = {}
+        self.lora_candidates = {}
         self.teacher_spec = None
         self._evaluations = {}
         self._lock = threading.RLock()
@@ -564,12 +817,20 @@ class ModelLibrary:
         return (all((base / name).is_file() for name in BASE_PINS)
                 and all((checkpoint / name).is_file() for name in CHECKPOINT_PINS))
 
-    def _public_models(self, candidates, teacher_spec, evaluations):
+    def _lora_base_present(self):
+        base = Path(self.args.base)
+        return all((base / name).is_file() for name in BASE_PINS)
+
+    def _public_models(self, candidates, teacher_spec, evaluations, lora_candidates=None):
         with self._lock:
             loaded = set(self.heads)
+            loaded_lora = set(self.lora_heads)
+            if lora_candidates is None:
+                lora_candidates = dict(self.lora_candidates)
             old_by_id = {item.get("id"): item for item in self.models if isinstance(item, dict)}
         items = []
-        if self._assets_present() or self.model is not None or "official" in loaded:
+        assets_ok = self._assets_present()
+        if assets_ok or self.model is not None or "official" in loaded:
             items.append(dict(
                 id="official",
                 name="官方基线",
@@ -577,6 +838,19 @@ class ModelLibrary:
                 training_summary="官方发布的 Kev 策略，使用原版编码器和决策头。",
                 evaluation=copy.deepcopy(evaluations.get("official")),
             ))
+        if self._lora_base_present() or self.lora_model is not None or loaded_lora:
+            for model_id, spec in lora_candidates.items():
+                items.append(dict(
+                    id=model_id,
+                    name=spec["name"],
+                    kind="model",
+                    training_summary=spec["training_summary"],
+                    evaluation=copy.deepcopy(spec.get("evaluation")),
+                ))
+            for model_id in sorted(loaded_lora):
+                if model_id not in lora_candidates and model_id in old_by_id:
+                    items.append(old_by_id[model_id])
+        if assets_ok or self.model is not None or "official" in loaded:
             # Most recent published runs are deliberately first.  The official
             # baseline remains first so existing clients retain their default;
             # the remaining entries retain candidate_models' stable order.
@@ -619,13 +893,18 @@ class ModelLibrary:
 
     def _published_files_stamp(self, runs, preparation):
         names = (*_PUBLISHED_FILES, "resolved-config.json", "calibration.json",
-                 "gameplay/result.json", "gameplay/resolved-config.json")
+                 "gameplay/result.json", "gameplay/resolved-config.json",
+                 "audit.json", "epochs.jsonl", "artifacts.sha256.json",
+                 "blind50-summary.json", "replication-150-summary.json",
+                 "blind-gameplay50-summary.json", "confirm50-summary.json")
         paths = {path for name in names for path in runs.glob("*/" + name)}
         if preparation:
             paths.add(Path(preparation) / "calibration.json")
         with self._lock:
             for spec in self.candidates.values():
                 paths.add(spec["trial_result"])
+                paths.add(spec["checkpoint"] / "head.pt")
+            for spec in self.lora_candidates.values():
                 paths.add(spec["checkpoint"] / "head.pt")
         stamps = []
         for path in sorted(paths):
@@ -658,13 +937,15 @@ class ModelLibrary:
                 self._last_refresh = now
                 return self.models
         candidates = candidate_models(root) if self._assets_present() else {}
+        lora_candidates = lora_candidate_models(root) if self._lora_base_present() else {}
         teacher_spec = teacher_setup(root, prep)
         stats = (dict(evaluations) if isinstance(evaluations, dict)
             else _gameplay_statistics(root, candidates, teacher_spec))
-        models = self._public_models(candidates, teacher_spec, stats)
+        models = self._public_models(candidates, teacher_spec, stats, lora_candidates=lora_candidates)
         with self._lock:
             self.runs = root
             self.candidates = candidates
+            self.lora_candidates = lora_candidates
             self.teacher_spec = teacher_spec
             self._evaluations = stats
             snapshot = tuple(models)
@@ -775,23 +1056,93 @@ class ModelLibrary:
             self.heads[name] = head.requires_grad_(False).eval()
             self._loaded_head_pins[name] = pin
 
+    def load_lora_model(self, name):
+        with self._lock:
+            spec = self.lora_candidates.get(name)
+            pin = ((spec["checkpoint_files"]["head.pt"], spec["checkpoint_files"]["adapter_model.safetensors"])
+                   if spec else None)
+            if name in self.lora_heads and (spec is None or self._loaded_lora_pins.get(name) == pin):
+                return
+        if spec is None:
+            raise ValueError(f"Unknown published LoRA model: {name}")
+        ckpt_dir = Path(spec["checkpoint"]).resolve()
+        pins = spec["checkpoint_files"]
+        verify_pins(self.args.base, BASE_PINS)
+        for filename, sha in pins.items():
+            if digest(ckpt_dir / filename) != sha:
+                raise ValueError(f"Candidate LoRA checkpoint was modified: {filename}")
+
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        import torch
+        from kev.checkpoint import Checkpoint, LoadOptions, Meta
+        from kev2048_release import native, round21_lora_fit as fit
+
+        meta = Meta.from_dict(torch.load(ckpt_dir / "head.pt", map_location="cpu", weights_only=True))
+        hc = meta.extra.get("head_capacity") if isinstance(meta.extra, dict) else None
+        if (meta.weights != "lora" or meta.head_dim != 256 or meta.temperature != 1.0
+                or (isinstance(hc, dict) and hc.get("adapter_sha256")
+                    and hc.get("adapter_sha256") != pins["adapter_model.safetensors"])):
+            raise ValueError(f"Candidate LoRA checkpoint identity mismatch: {name}")
+
+        with self._lock:
+            if not self.configured:
+                native.configure(self.args)
+                self.configured = True
+            if self.lora_model is None:
+                ck = Checkpoint(str(ckpt_dir))
+                ck.meta.base = str(Path(self.args.base).resolve())
+                ck.meta.base_revision = None
+                tok, m = ck.load(self.args.device, LoadOptions(dtype=torch.float32, merge=False, temperature=1.0))
+                fit.no_dropout(m)
+                m.lm.gradient_checkpointing_disable()
+                m.eval().requires_grad_(False)
+                self.lora_tokenizer, self.lora_model, self.lora_meta = tok, m, copy.copy(ck.meta)
+                adapter_name = "default"
+            else:
+                self.lora_model.lm.load_adapter(str(ckpt_dir), adapter_name=name, is_trainable=False)
+                self.lora_model.lm.to(self.args.device)
+                fit.no_dropout(self.lora_model)
+                self.lora_model.eval().requires_grad_(False)
+                adapter_name = name
+            head = copy.deepcopy(self.lora_model.head)
+            head.load_state_dict(meta.head)
+            head.temperature = 1.0
+            head.to(self.args.device).requires_grad_(False).eval()
+            self.lora_heads[name] = head
+            self._lora_adapter_names[name] = adapter_name
+            self._loaded_lora_pins[name] = pin
+            self._lora_specs[name] = dict(spec)
+
     def load(self, names):
         names = list(names)
         if "teacher" in names:
             self.load_teacher()
         neural = [name for name in names if name != "teacher"]
-        if neural:
+        with self._lock:
+            lora_known = set(self.lora_candidates) | set(self.lora_heads)
+        lora_names = [name for name in neural if name in lora_known]
+        head_names = [name for name in neural if name not in lora_known]
+        if head_names:
             self.load_encoder()
-            for name in neural:
+            for name in head_names:
                 self.load_head(name)
+        for name in lora_names:
+            self.load_lora_model(name)
         return self.decide
 
     def decide(self, requests):
-        results, shared = {}, {}
+        results, shared, lora_requests = {}, {}, []
         with self._lock:
             teacher = self.teacher
             tokenizer, model = self.tokenizer, self.model
-            heads = {name: self.heads.get(name) for name, _ in requests if name != "teacher"}
+            heads = {name: self.heads.get(name) for name, _ in requests
+                     if name != "teacher" and name not in self.lora_heads}
+            lora_heads = {name: self.lora_heads.get(name) for name, _ in requests if name in self.lora_heads}
+            lora_adapters = {name: self._lora_adapter_names.get(name) for name in lora_heads}
+            lora_specs = {name: self._lora_specs.get(name) for name in lora_heads}
+            lora_tok, lora_model = self.lora_tokenizer, self.lora_model
             device = self.args.device
         for name, game in requests:
             if name == "teacher":
@@ -800,6 +1151,10 @@ class ModelLibrary:
                 started = time.perf_counter()
                 values = teacher.values(game.state)
                 results[name] = dict(action_values=values, decision_ms=(time.perf_counter() - started) * 1000)
+            elif name in lora_heads:
+                if lora_heads.get(name) is None or lora_model is None or lora_tok is None or lora_specs.get(name) is None:
+                    raise RuntimeError(f"LoRA model has not been loaded: {name}")
+                lora_requests.append((name, game))
             else:
                 if heads.get(name) is None or model is None or tokenizer is None:
                     raise RuntimeError(f"Model has not been loaded: {name}")
@@ -825,4 +1180,46 @@ class ModelLibrary:
                             probabilities=dict(zip(options, probabilities, strict=True)),
                             decision_ms=encode_ms + (time.perf_counter() - started) * 1000,
                         )
+        if lora_requests:
+            import torch
+            from kev2048_release import native, round21_lora_fit as fit
+
+            pause_enc = prethink_enc = None
+            with self._lock, torch.no_grad():
+                for name, game in lora_requests:
+                    spec = lora_specs[name]
+                    raw_board = nested(game.state)
+                    orig_options = legal(game.state)
+                    canon_board, tid = canonicalize_board_bl(raw_board)
+                    orig_set = set(orig_options)
+                    canon_valid = [d for d in DIRECTIONS if inverse_action(d, tid) in orig_set]
+                    row = {"board": canon_board, "valid_moves": canon_valid}
+                    prompt_mode = spec["prompt_mode"]
+                    if prompt_mode == "native":
+                        enc = native.record(lora_tok, lora_model, row)
+                    elif prompt_mode == "rowcol_pause4":
+                        if pause_enc is None:
+                            from kev2048_release.head_capacity.aux_rowcol_ablation import encode_rowcol_pause
+                            pause_enc = encode_rowcol_pause
+                        enc = pause_enc(lora_tok, lora_model, row, n_pause=int(spec["n_pause"]))
+                    elif prompt_mode == "rowcol_prethink4":
+                        if prethink_enc is None:
+                            from kev2048_release.head_capacity.aux_prethink_r2 import encode_rowcol_prethink
+                            prethink_enc = encode_rowcol_prethink
+                        enc = prethink_enc(lora_tok, lora_model, row, n_think=int(spec["n_think"]))
+                    else:
+                        raise ValueError(f"Unsupported LoRA prompt_mode: {prompt_mode!r}")
+
+                    lora_model.lm.set_adapter(lora_adapters[name])
+                    if device == "cuda":
+                        torch.cuda.synchronize()
+                    started = time.perf_counter()
+                    (features,) = fit.encoded_features(lora_model, [enc])
+                    probs = lora_heads[name](*features).float().softmax(-1).cpu().tolist()
+                    if device == "cuda":
+                        torch.cuda.synchronize()
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    raw_map = {inverse_action(cd, tid): float(p) for cd, p in zip(canon_valid, probs, strict=True)}
+                    ordered = {d: raw_map[d] for d in orig_options}
+                    results[name] = dict(probabilities=ordered, decision_ms=elapsed_ms)
         return results

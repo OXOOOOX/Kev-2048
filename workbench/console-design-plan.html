@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2048 训练控制台策划</title>
+<style>
+:root{color-scheme:light;--paper:#faf9f5;--white:#fffefb;--ink:#202c2d;--muted:#526263;--line:#d4d9d3;--accent:#155f59;--tint:#e6f1ec;--warm:#a84526}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.68 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+a{color:var(--accent);text-underline-offset:.23em}a:hover{text-decoration-thickness:2px}
+button,select{font:inherit;color:inherit}button,select{border:1px solid #b9c7bf;border-radius:6px;background:var(--white);padding:.38rem .72rem;cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #167b8a;outline-offset:3px}button:disabled{opacity:.48;cursor:default}button[aria-pressed=true],button.primary{color:white;background:var(--accent);border-color:var(--accent)}
+main,.mast{max-width:1120px;margin:auto;padding-inline:clamp(16px,4vw,48px)}.mast{display:flex;align-items:center;justify-content:space-between;gap:15px;padding-block:16px;border-bottom:1px solid var(--line)}.mast strong{font-size:.9rem;letter-spacing:.09em}.mast nav,.links,.controls,.options{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.mast nav{gap:18px;font-size:.86rem}.mast a{text-decoration:none}
+header.intro{padding:clamp(24px,4.5vw,54px) 0 20px}.overline,.subtle{color:var(--muted);font-size:.88rem}.overline{margin:0 0 .25rem;font-weight:600}.intro h1{margin:0;font-size:clamp(2.05rem,4.9vw,3.85rem);line-height:1.22;letter-spacing:-.045em}.intro .lead{margin:.8rem 0 .2rem;max-width:54em;font-size:clamp(1.02rem,1.5vw,1.22rem)}
+h2{margin:0 0 .65rem;font-size:clamp(1.45rem,2.4vw,2.05rem);line-height:1.32;letter-spacing:-.035em}h3{margin:.15rem 0 .5rem;font-size:1.08rem}p{margin:.4rem 0 .7rem}
+section.chapter{border-top:1px solid var(--line);padding:clamp(24px,4vw,44px) 0}section.chapter:first-of-type{border-top:0;padding-top:8px}section[id]{scroll-margin-top:15px}
+.figure{background:var(--white);border:1px solid var(--line);border-radius:12px;overflow:hidden}.figure-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--line)}.figure-head h2{font-size:1.16rem;margin:0}.figure-head button{font-size:.88rem}
+.pane{padding:clamp(14px,2.2vw,26px)}[hidden]{display:none!important}.scene{display:grid;grid-template-columns:minmax(190px,1fr) minmax(210px,1.2fr) minmax(150px,.85fr);align-items:start;gap:clamp(16px,2.8vw,34px)}.scene.train{grid-template-columns:minmax(190px,1fr) minmax(220px,2.15fr)}
+.scene p,.scene dt,.scene dd{margin:0}.scene .row-title{font-size:1.06rem;font-weight:650;margin-bottom:.45rem}.board{--gap:5px;position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:repeat(4,minmax(0,1fr));gap:var(--gap);padding:var(--gap);aspect-ratio:1;width:100%;max-width:290px;background:#c2c9bf;border-radius:8px;isolation:isolate}
+.tile{display:grid;place-items:center;line-height:1;border-radius:4px;background:#e5e8e0;color:#193436;font-size:clamp(17px,2.1vw,29px);font-weight:700}.tile[data-value="2"]{background:#f4f3e7}.tile[data-value="4"]{background:#e4eddf}.tile[data-value="8"]{background:#c4e1ce}.tile[data-value="16"]{background:#98c7ae}.tile[data-value="32"]{background:#69a98f;color:#112f29}.tile[data-value="64"]{background:#397966;color:#fff}.tile[data-value="128"]{background:#ebc48b}.tile[data-value="256"]{background:#e79f6b}.tile[data-value="512"]{background:#a44327;color:#fff}.tile[data-value="1024"],.tile[data-value="2048"]{background:#79402e;color:white}.tile.merged{box-shadow:inset 0 0 0 3px #823722}
+.board.is-sliding>.tile{color:transparent!important;background:#e5e8e0!important;box-shadow:none}.fx-layer{position:absolute;inset:0;pointer-events:none;z-index:2;overflow:hidden}.fx-layer .fx-tile{position:absolute}
+.caption{font-size:.83rem;color:var(--muted);margin-top:.35rem!important}.scene .stats{margin:.4rem 0 .85rem}.stats>div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:.23rem 0}.stats dt{color:var(--muted)}.stats dd{font-weight:650;text-align:right}
+.prob{display:grid;grid-template-columns:3.6em 1fr 4.2em;align-items:center;gap:8px;font-size:.86rem;margin:.25rem 0}.prob strong{text-align:right;font-weight:550}.track{height:6px;background:#e5e9e4;border-radius:8px;overflow:hidden}.track i{display:block;height:100%;background:#839a92}.prob.chosen .track i{background:var(--accent)}.prob.chosen{font-weight:700}.legend{font-size:.81rem;color:var(--muted)}
+.compares{border-left:1px solid var(--line);padding-left:clamp(10px,1.9vw,22px)}.mini{display:grid;grid-template-columns:64px 1fr;gap:8px;align-items:center;padding:.6rem 0;border-bottom:1px solid var(--line)}.mini .board{--gap:2px;max-width:64px;border-radius:3px}.mini .tile{border-radius:1px;font-size:9px}.mini b,.mini small{display:block}.mini small{color:var(--muted);font-size:.78rem}
+.controls{margin-top:14px}.controls button,.options button,.options select{min-height:36px;font-size:.88rem}.figure-note{font-size:.85rem;color:var(--muted);margin:0;padding:10px 20px;background:#f2f4ed;border-top:1px solid var(--line)}.train .stats{max-width:440px}.train .options{margin:.5rem 0}.train-summary{margin:.5rem 0!important}
+.choice{display:grid;grid-template-columns:minmax(125px,1fr) 3fr;gap:12px;padding:13px 0;border-bottom:1px solid var(--line)}.choice:last-child{border-bottom:0}.choice h3,.choice p{margin:0}.choice h3{font-size:1rem}
+.table-wrap{overflow:auto;margin:.8rem 0}.table-wrap:focus-visible{outline:2px solid var(--accent)}table{width:100%;border-collapse:collapse;text-align:left;font-size:.93rem}th,td{vertical-align:top;padding:.63rem .75rem;border-bottom:1px solid var(--line)}th{font-weight:700;background:#eef1ea}tr td:first-child{font-weight:650}table a{white-space:nowrap}.numeric th,.numeric td{text-align:right}.numeric th:first-child,.numeric td:first-child{text-align:left}.numeric .top-row{background:var(--tint)}
+.source-link{font-size:.86rem;margin:.6rem 0;color:var(--muted)}.source-link a+a{margin-left:.7rem}.triplet{display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(14px,2vw,25px);margin-top:18px}.triplet>div{border-top:3px solid var(--accent);padding-top:10px}.triplet h3{font-size:1.03rem}.triplet p{font-size:.93rem}.callout{background:var(--tint);border-left:4px solid var(--accent);padding:12px 15px;margin:16px 0}.steps{padding-left:1.4rem}.steps li{padding:.3rem 0}.foot{padding:16px 0 35px;border-top:1px solid var(--line);font-size:.85rem;color:var(--muted)}
+@media(max-width:820px){.scene{grid-template-columns:minmax(150px,.95fr) minmax(195px,1.1fr)}.compares{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:10px 18px;border:0;padding:0}.compares .row-title{font-size:.88rem;margin:0}.mini{border-bottom:0;padding:0}.triplet{grid-template-columns:1fr;gap:10px}.triplet>div{border-top:1px solid var(--line)}}
+@media(max-width:560px){.mast nav{gap:.7rem}.mast nav a:first-child{display:none}.mast{padding-block:10px}.intro{padding-top:24px!important}.scene,.scene.train{grid-template-columns:1fr}.board{max-width:240px}.compares{grid-column:1}.mini{grid-template-columns:48px 1fr}.mini .board{width:48px}.mini .tile{font-size:7px}.compares .row-title{width:100%}.figure-head{padding:12px 14px}.pane{padding:14px}.figure-note{padding:10px 14px}.choice{grid-template-columns:1fr;gap:4px}.research{min-width:650px}.numeric{min-width:425px}.triplet p{margin-bottom:.25rem}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation:none!important;transition:none!important}}
+@media print{body{background:white;font-size:10.5pt}.mast nav,.controls,.options,.figure-head .links{display:none}.intro{padding-top:12px!important}main,.mast{max-width:none;padding-inline:0}.chapter{padding-block:14px!important}.figure,.choice,.triplet>div,tr{break-inside:avoid}.table-wrap{overflow:visible}table{font-size:9pt}.research,.numeric{min-width:0}.board,.tile,.track,.callout{print-color-adjust:exact}.foot{padding-bottom:0}}
+</style>
+</head>
+<body>
+<div class="mast"><strong>KEV / 2048</strong><nav aria-label="策划目录"><a href="#examples">盘面样例</a><a href="#research">产品调研</a><a href="#design">控制台方案</a><a href="#delivery">实施与验收</a></nav></div>
+<main>
+<header class="intro"><p class="overline">本地工作台 · 产品策划 · 2026 年 11 月 23 日</p><h1>2048 训练控制台策划</h1><p class="lead">建议把工作台的首屏留给正在处理的盘面。训练时能看到老师教哪一步，测评时能看到模型走哪一步，完成后可以从结果直接回到那一局。</p></header>
+
+<section class="chapter" id="examples" aria-labelledby="example-title">
+<div class="figure">
+<div class="figure-head"><h2 id="example-title">用真实记录试一试</h2><div class="links" role="group" aria-label="历史示例"><button type="button" id="show-game" aria-pressed="true" aria-controls="game-pane">整局测评</button><button type="button" id="show-train" aria-pressed="false" aria-controls="train-pane">训练批次</button></div></div>
+<div class="pane" id="game-pane">
+<div class="scene">
+<div><p class="row-title">2k 决策头 · KL 0.03</p><div class="board" id="game-board"></div><p class="caption" id="frame-caption"></p></div>
+<div><p class="row-title">首次合出 512 的四步过程</p><p class="subtle">开发测评种子 2611230102</p>
+<dl class="stats"><div><dt>当前步</dt><dd id="turn"></dd></div><div><dt>落子前后总分</dt><dd id="score"></dd></div><div><dt>最终选择</dt><dd id="decision"></dd></div></dl>
+<p class="legend">模型落子前的方向概率 · 满量程 100%</p><div id="probabilities"></div>
+</div><div class="compares"><p class="row-title">同种子的另两局</p><div id="comparisons"></div></div>
+</div>
+<div class="controls" role="group" aria-label="测评片段"><button type="button" id="play" class="primary">从第 284 步播放</button><button type="button" id="prev">上一步</button><button type="button" id="next">下一步</button><button type="button" id="before" aria-pressed="false">看落子前</button></div>
+</div>
+<div class="pane" id="train-pane" hidden>
+<div class="scene train"><div><p class="row-title">第三轮 LoRA · 历史批次</p><div class="board" id="sample-board"></div><p class="caption" id="sample-caption"></p></div>
+<div><p class="row-title">同一批次的 16 张训练盘面</p><p class="subtle">正式 LoRA · 第 1 轮 · 优化器 125 / 125 步 · 本轮截至该步的平均损失 1.3265</p>
+<div class="options"><label for="sample">选择样本</label><select id="sample"></select></div>
+<dl class="stats"><div><dt>训练数据行</dt><dd id="row"></dd></div><div><dt>阶段与来源</dt><dd id="stage"></dd></div><div><dt>老师推荐</dt><dd id="teacher"></dd></div></dl>
+<p class="legend">点老师推荐的方向，可以预演这一步的平移和合并。</p><div class="options" id="teacher-options" role="group" aria-label="老师走法预览"></div>
+</div></div></div>
+<p class="figure-note" id="evidence-note"></p>
+</div>
+<noscript><p>历史记录中，种子 2611230102 的 KL 0.03 候选在第 288 步向下合成 512，模型给该方向 50.74%，得分从 3,928 升到 4,440。第三轮 LoRA 第 125 步的样本 2 来自训练集第 1,997 行，老师同时推荐向左和向右。启用 JavaScript 可逐步浏览示例。</p></noscript>
+</section>
+
+<section class="chapter" id="research"><h2>五款训练控制台，分别借鉴什么</h2><p>调研围绕自动接入、从指标找到样本、复核跨模型结果三个问题。交互依据来自官方文档，星数为查阅时的约数，反映各公开仓库的关注度。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="训练控制台调研对照"><table class="research"><thead><tr><th>产品</th><th>官方工作流</th><th>在 2048 里的取舍</th><th>来源</th></tr></thead><tbody>
+<tr><td>TensorBoard</td><td>图像摘要默认显示最新记录，可以按 step 回到旧图。</td><td>把损失点与同一试验、轮次、优化器步的盘面批次连起来。</td><td><a href="https://www.tensorflow.org/tensorboard/image_summaries">图像摘要</a> · <a href="https://github.com/tensorflow/tensorboard">7.2k ★</a></td></tr>
+<tr><td>Weights &amp; Biases</td><td>Tables 把样本和预测放在同一行，支持筛选，并能在同一测试集上比较模型。</td><td>每个种子一行，展开比较各模型的盘面与结果。固定诊断盘则按相同盘面比较动作。</td><td><a href="https://docs.coreweave.com/products/wandb/tables">W&amp;B Tables</a> · <a href="https://github.com/wandb/wandb">11.3k ★</a></td></tr>
+<tr><td>ClearML</td><td>Debug Samples 可切换记录轮次，再在该轮样本间前后翻看。</td><td>提供“选批次”和“选批内盘面”两层操作。查看旧批次时，仍提示后台有新记录。</td><td><a href="https://clear.ml/docs/latest/docs/webapp/webapp_exp_track_visual/#debug-samples">样本浏览</a> · <a href="https://github.com/clearml/clearml">6.9k ★</a></td></tr>
+<tr><td>MLflow</td><td>一次 run 关联参数、指标与产物，指标可以关联模型和数据集。</td><td>让每条测评结论能追溯到模型版本、种子集合、测评设置和原始结果文件。</td><td><a href="https://mlflow.org/docs/latest/ml/tracking/">实验跟踪</a> · <a href="https://github.com/mlflow/mlflow">28.9k ★</a></td></tr>
+<tr><td>SwanLab</td><td>实验表并排展示配置和指标，多实验图表可对比同一个指标的变化。</td><td>历史结果采用固定列。进入具体试验再展开曲线、超参数与轨迹。</td><td><a href="https://docs.swanlab.cn/guide_cloud/experiment_track/view-result.html">实验结果视图</a> · <a href="https://github.com/SwanHubX/SwanLab">4.4k ★</a></td></tr>
+</tbody></table></div>
+</section>
+
+<section class="chapter" id="design"><h2>打开控制台，第一屏看什么</h2>
+<p>沿用「训练控制台」「回看」「即时游玩」三个入口。控制台左侧列出任务，中间给选中的任务展示盘面，右侧解释这块盘面对应的指标。桌面能同屏对照，手机先显示当前盘面与结论，种子选择和模型名始终可见，横滑可以看其余模型。</p>
+<div class="choice"><h3>总览</h3><p>首次打开选中最近上报的运行中任务，显示类型、阶段、带单位的进度和上次更新时间。完成任务归入历史列表。用户一旦选中任务、种子或旧批次，就保持这个视角，旁边出现「回到最新」。原始日志放在详情末尾。</p></div>
+<div class="choice"><h3>训练</h3><p>默认展开一张最近上报的训练盘面和批内缩略图，旁边显示试验名、轮次、优化器步数和平均损失。所有并列的老师走法都显示箭头。候选动作和概率只在有同盘面、同检查点的预测记录时展示。切换独立样本时整盘换图，点老师方向时预演平移和合并。点击损失曲线上的已记录点，可回到该批盘面。</p></div>
+<div class="choice"><h3>整局测评</h3><p>种子用按钮切换，同一种子的官方基线和候选各占一列，显示各自步数、分数、最大块、方向及 0–100% 概率。按真实相邻两帧播放滑动、合并和新块生成。并发摘要给出当前批次、活动种子数、模型数、对局数与落子速度。复用的基线注明轨迹来源，早终局的模型停在末帧。</p></div>
+<div class="choice"><h3>推理、测速与回看</h3><p>单步推理展示落子前盘面、合法方向与模型输出。搜索教师的方向分值保留原单位。测速优先展示设备、批量大小和已测得的耗时或吞吐，有轨迹才提供盘面入口。任务结果点进「回看」沿用同一模型名、种子和步数，512、1024、2048 的首次合成标记从前四步播放。</p></div>
+<p class="callout">实时模式跟随最新记录。用户回退时冻结浏览位置，采集照常继续。跳过多步或跨样本时直接显示新盘面。开启系统“减少动态效果”后，用高亮格、方向和分数变化保留同样的信息。</p>
+</section>
+
+<section class="chapter" id="results"><h2>一张结果表，读清楚为什么结束</h2>
+<p>「8000 候选筛选」的执行状态是<strong>已完成</strong>，筛选结论是<strong>未晋级 100 局</strong>。本轮在同一组 30 个开发种子上新算候选 30 局，复用另外三个模型各 30 局。复用数量单列，候选成功率的分母为 30。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="同组30个种子的筛选结果"><table class="numeric"><thead><tr><th>模型</th><th>达到 2048</th><th>达到 1024</th><th>达到 512</th><th>得分中位数</th></tr></thead><tbody>
+<tr><td>8k · KL 0.15 · 本轮候选</td><td>0 / 30</td><td>0 / 30</td><td>0 / 30</td><td>1,042</td></tr>
+<tr class="top-row"><td>2k · KL 0.03 · 本组最强对照</td><td>0 / 30</td><td>0 / 30</td><td>2 / 30</td><td>1,548</td></tr>
+<tr><td>2k · KL 0.15 · 对照</td><td>0 / 30</td><td>0 / 30</td><td>2 / 30</td><td>1,126</td></tr>
+<tr><td>官方基线 · 对照</td><td>0 / 30</td><td>0 / 30</td><td>0 / 30</td><td>1,446</td></tr>
+</tbody></table></div>
+<p>这轮按达到 2048、1024、512 的局数和得分中位数依次比较，候选须严格超过最强对照才扩到 100 局。前两项持平，第三项为 0 比 2，决定了这轮结果。建议点击「2 / 30」即可看到两局种子，继续点开首次合成片段。</p>
+<p class="source-link">本地依据　<a href="../runs/gameplay-dev-head8000-staged-20261123/screening-decision.json">筛选决策</a> <a href="../runs/gameplay-dev-head8000-staged-20261123/result.json">最终摘要</a> <a href="../runs/gameplay-dev-head2000-20261123/lr8e-5-kl003/2611230102/moves.jsonl">示例逐步轨迹</a></p>
+</section>
+
+<section class="chapter" id="automation"><h2>自动更新与统一口径</h2>
+<div class="triplet">
+<div><h3>接入一次，后续按类型发现</h3><p>复用现有标准训练日志与 SSE 推送。下一步让测评、推理和测速生产端也声明任务类型、运行标识、配置指纹与结果位置，控制台自动发现。旧目录通过兼容读取器识别，多个事件源归到同一任务。</p></div>
+<div><h3>进度由日志驱动</h3><p>训练按试验、轮次和优化器步数定位，测评按模型、种子和对局步数定位。断线保留最后画面和时间。重连取最新快照，以事件标识和运行尝试去重。长时间没日志显示最后上报时间，完成和失败均以明确终态为准。</p></div>
+<div><h3>同口径进入同一张表</h3><p>运行状态、筛选结论、模型版本、数据或种子集合、测评设置分别保存。配对排名要求相同种子集与测评协议，复用记录保留来源和指纹。首达步数同时列出达标局数，逐局步数差只在双方都达标的配对子集计算。</p></div>
+</div>
+<p><strong>现有能力与新增工作。</strong> 训练日志已支持每轮第 1 步、每 10 步和末步的优化器记录，最多预览 64 张，网页已能实时推送。标准损失是本轮截至该步按盘面数加权的平均训练目标。策划新增的是首屏盘面、历史批次索引、跨任务自动发现、统一结果表和从指标直达轨迹的入口。不同损失函数分别成图，验证损失单列。</p>
+<p><strong>开销控制。</strong> 总览只推送摘要和当前选中盘面，历史批次和完整轨迹按需加载。监视器只读取记录。即使某项指标缺失，已有盘面、老师标签、状态与时间仍可使用。</p>
+<p class="source-link">项目依据　<a href="TRAINING-WATCH.md">训练日志格式</a> <a href="README.md">工作台与回看说明</a></p>
+</section>
+
+<section class="chapter" id="delivery"><h2>实施顺序与验收</h2>
+<ol class="steps">
+<li><strong>第一版先让现有数据好读。</strong> 首屏展开训练盘面，保留种子按钮和并排对照，把执行状态、筛选结论、新算与复用局数分开显示。验收用第三轮第 125 步的 16 张盘面，以及上面的 30 局初筛。</li>
+<li><strong>第二版打通从指标到证据的路径。</strong> 补其他任务类型的自动发现、按步读取历史批次、同组模型结果表和回看深链接。验收用原有 300 局核对种子、步数、分数和最大块。点击本例的 512 标记应从第 284 步播到 288 步。查看旧记录时推送十次，选中的样本或种子保持不动。</li>
+<li><strong>第三版回答“模型学会了什么”。</strong> 固定一组覆盖前、中、后期的开发集诊断盘，按同一盘面比较不同检查点的模型选择、概率与老师走法。优先使用已有验证预测，确需补录时随以后的验证任务执行。每张诊断盘标明数据版本与检查点，保留并列老师标签。</li>
+</ol>
+<p class="callout"><strong>建议验收目标</strong>　控制台已打开时，新标准任务首条完整日志落盘后 5 秒内出现。已接入任务的事件从落盘到前台可见，本机正常负载下 P95 在 1 秒内。两项都用带时间戳的回放日志测量。训练产生下一条记录的等待时间单独显示。</p>
+</section>
+<footer class="foot">独立策划稿。示例使用 2026 年 11 月 23 日已记录的批次和开发测评轨迹，打开本页可离线查看。</footer>
+</main>
+<script type="application/json" id="records">{"samples":[{"row":1386,"board":[[4,2,16,8],[2,32,64,32],[0,16,32,4],[0,2,0,2]],"stage":"early","source_policy":"stock","best_actions":["right"]},{"row":1997,"board":[[512,256,64,16],[128,8,4,2],[4,0,2,2],[0,0,0,0]],"stage":"late","source_policy":"perturbed","best_actions":["left","right"]},{"row":1686,"board":[[4,16,32,256],[0,2,4,8],[0,0,8,4],[0,0,0,0]],"stage":"middle","source_policy":"perturbed","best_actions":["left"]},{"row":1197,"board":[[8,2,128,2],[4,32,16,64],[2,8,8,32],[0,2,4,16]],"stage":"middle","source_policy":"official","best_actions":["down"]},{"row":1940,"board":[[512,128,16,4],[256,32,8,4],[64,4,4,0],[4,0,0,0]],"stage":"late","source_policy":"perturbed","best_actions":["left"]},{"row":842,"board":[[0,0,0,32],[4,4,16,64],[0,16,8,4],[4,2,2,2]],"stage":"early","source_policy":"official","best_actions":["down","right"]},{"row":869,"board":[[8,32,2,8],[2,8,16,64],[0,2,8,16],[0,2,2,8]],"stage":"early","source_policy":"official","best_actions":["up"]},{"row":633,"board":[[2,4,0,2],[4,2,4,0],[2,8,16,0],[4,8,64,256]],"stage":"middle","source_policy":"teacher","best_actions":["down","left","right"]},{"row":1362,"board":[[0,0,4,4],[2,0,2,8],[4,4,8,16],[4,8,2,32]],"stage":"early","source_policy":"stock","best_actions":["right"]},{"row":370,"board":[[0,4,8,16],[0,0,2,64],[4,2,64,512],[4,8,256,1024]],"stage":"late","source_policy":"teacher","best_actions":["down"]},{"row":1965,"board":[[1024,2,4,8],[512,32,2,4],[256,16,2,2],[2,64,2,4]],"stage":"late","source_policy":"perturbed","best_actions":["up","down"]},{"row":1925,"board":[[16,128,512,1024],[8,16,32,128],[8,2,0,0],[2,4,2,0]],"stage":"late","source_policy":"perturbed","best_actions":["up","right"]},{"row":631,"board":[[0,2,0,2],[0,0,2,8],[0,2,8,16],[2,8,32,128]],"stage":"middle","source_policy":"teacher","best_actions":["down"]},{"row":357,"board":[[256,8,4,0],[256,4,2,0],[512,0,0,0],[4,0,0,0]],"stage":"late","source_policy":"teacher","best_actions":["up"]},{"row":516,"board":[[8,32,128,512],[4,16,32,0],[8,16,0,0],[2,4,0,2]],"stage":"late","source_policy":"teacher","best_actions":["right"]},{"row":469,"board":[[0,2,0,4],[0,0,2,4],[2,4,16,32],[8,64,512,1024]],"stage":"late","source_policy":"teacher","best_actions":["down","left","right"]}],"comparison":[{"name":"\u5b98\u65b9\u57fa\u7ebf","turn":52,"score":272,"board":[[2,32,4,8],[8,4,16,2],[4,2,8,16],[2,4,2,4]]},{"name":"2k \u00b7 KL 0.15","turn":104,"score":768,"board":[[8,16,4,32],[4,32,16,8],[2,64,8,4],[16,8,4,2]]}],"terminalTurn":371,"frames":[{"turn":284,"before":[[0,0,0,16],[2,4,0,64],[0,2,16,128],[2,4,128,256]],"after":[[0,0,0,16],[0,4,0,64],[2,2,16,128],[4,4,128,256]],"action":"down","probabilities":{"up":0.06886300444602966,"down":0.4082082211971283,"left":0.13441824913024902,"right":0.3885105550289154},"spawn":[2,0,2],"gained":4,"score":3652},{"turn":285,"before":[[0,0,0,16],[0,4,0,64],[2,2,16,128],[4,4,128,256]],"after":[[0,0,0,16],[0,0,4,64],[0,4,16,128],[2,8,128,256]],"action":"right","probabilities":{"up":0.18238671123981476,"left":0.21915672719478607,"right":0.598456621170044},"spawn":[3,0,2],"gained":12,"score":3664},{"turn":286,"before":[[0,0,0,16],[0,0,4,64],[0,4,16,128],[2,8,128,256]],"after":[[2,4,4,16],[0,8,16,64],[0,0,128,128],[0,2,0,256]],"action":"up","probabilities":{"up":0.6407574415206909,"left":0.3592425584793091},"spawn":[3,1,2],"gained":0,"score":3664},{"turn":287,"before":[[2,4,4,16],[0,8,16,64],[0,0,128,128],[0,2,0,256]],"after":[[0,2,8,16],[4,8,16,64],[0,0,0,256],[0,0,2,256]],"action":"right","probabilities":{"up":0.24776041507720947,"down":0.2277757078409195,"left":0.08323667198419571,"right":0.4412271976470947},"spawn":[1,0,4],"gained":264,"score":3928},{"turn":288,"before":[[0,2,8,16],[4,8,16,64],[0,0,0,256],[0,0,2,256]],"after":[[0,0,0,0],[0,0,8,16],[2,2,16,64],[4,8,2,512]],"action":"down","probabilities":{"up":0.190585196018219,"down":0.5074167251586914,"left":0.301998108625412},"spawn":[2,0,2],"gained":512,"score":4440}]}</script>
+<script>
+'use strict';
+/* Deterministic one-slide visual layout, independent of the logged random spawn. */
+function slidePlan(board, direction) {
+ if (!['up','down','left','right'].includes(direction)) return null;
+ const vertical=direction==='up'||direction==='down';
+ const reverse=direction==='down'||direction==='right';
+ const slid=Array(16).fill(0), moves=[], merges=[];
+ for(let lane=0;lane<4;lane++){
+  const cells=Array.from({length:4},(_,i)=>vertical?4*i+lane:4*lane+i);
+  if(reverse) cells.reverse();
+  const used=cells.filter(i=>board[i]!==0);
+  for(let i=0,k=0;i<used.length;i++,k++){
+   const from=used[i], to=cells[k], value=board[from];
+   moves.push({from,to,value});
+   if(i+1<used.length && board[used[i+1]]===value){
+    moves.push({from:used[++i],to,value});
+    slid[to]=value*2;
+    merges.push(to);
+   }else slid[to]=value;
+  }
+ }
+ return {slid,moves,merges};
+}
+const reducedMotion=typeof matchMedia==='function'?matchMedia('(prefers-reduced-motion: reduce)'):null;
+function boardTransition(board,tiles,before,after,action,spawn){
+ const plan=slidePlan(before,action);
+ if(!plan)return null;
+ // Live frames carry both boards. The spawn must be their sole difference after sliding.
+ if(spawn===undefined)spawn=after.findIndex((tile,i)=>tile!==plan.slid[i]);
+ if(!Number.isInteger(spawn) || spawn<0 || spawn>15 || plan.slid[spawn]!==0 || ![2,4].includes(after[spawn])
+         || !after.every((tile,i)=>i===spawn||tile===plan.slid[i])) return null;
+ const bounds=board.getBoundingClientRect();
+ if(!bounds.width || !bounds.height)return null;
+ const cells=tiles.map(tile=>{
+  const r=tile.getBoundingClientRect();
+  return {x:r.left-bounds.left,y:r.top-bounds.top,w:r.width,h:r.height}
+ });
+ return {board,plan,cells,after,spawn};
+}
+function overlayTile(layer,index,value,spawn=false){
+ const tile=document.createElement('div');
+ const {x,y,w,h}=layer.cells[index];
+ tile.className='tile fx-tile'+(spawn?' spawn':'');
+ tile.dataset.value=value;tile.textContent=value;
+ Object.assign(tile.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
+ layer.node.append(tile);
+ return tile;
+}
+function createBoardMotion(){
+ let effects=null;
+ function finish(){
+  if(!effects)return;
+  const {timers,animations,layers}=effects;
+  effects=null;
+  for(const id of timers)clearTimeout(id);
+  for(const animation of animations)animation.cancel();
+  for(const layer of layers){layer.node.remove();layer.board.classList.toggle('is-sliding',false)}
+ }
+ function animateBoards(inputs,speedValue){
+  if(!inputs.length||reducedMotion?.matches||typeof Element==='undefined'||typeof Element.prototype.animate!=='function')return;
+  const slideLength=Math.min(255,Math.round(216/speedValue));
+  const mergeLength=Math.min(132,Math.round(108/speedValue));
+  const popLength=Math.min(139,Math.round(122/speedValue));
+  const fx={layers:[],timers:[],animations:[]};effects=fx;
+  const defer=(ms, work)=>fx.timers.push(setTimeout(()=>{if(effects===fx)work()},ms));
+  const animate=(el,keys,options)=>fx.animations.push(el.animate(keys,options));
+  for(const info of inputs){
+   const node=document.createElement('div');
+   node.className='fx-layer';node.setAttribute('aria-hidden','true');
+   const layer={...info,node};fx.layers.push(layer);
+   layer.board.classList.toggle('is-sliding',true);
+   layer.board.append(node);
+   for(const {from,to,value} of layer.plan.moves){
+    const el=overlayTile(layer,from,value);
+    if(from!==to){
+     const dx=layer.cells[to].x-layer.cells[from].x;
+     const dy=layer.cells[to].y-layer.cells[from].y;
+     animate(el,[{transform:'translate(0,0)'},{transform:'translate('+dx+'px,'+dy+'px)'}],
+         {duration:slideLength,easing:'cubic-bezier(.23,.74,.35,1)',fill:'forwards'});
+    }
+   }
+  }
+  defer(slideLength,()=>{
+   for(const layer of fx.layers){
+    layer.node.replaceChildren();
+    for(const [i,value] of layer.plan.slid.entries()){
+     if(!value)continue;
+     const el=overlayTile(layer,i,value);
+     if(layer.plan.merges.includes(i)){
+      animate(el,[{transform:'scale(.92)'},{transform:'scale(1.14)',offset:.42},{transform:'scale(1)'}],
+          {duration:mergeLength,easing:'ease-out'});
+     }
+    }
+   }
+  });
+  defer(slideLength+mergeLength,()=>{
+   for(const layer of fx.layers){
+    const el=overlayTile(layer,layer.spawn,layer.after[layer.spawn],true);
+    animate(el,[{opacity:0,transform:'scale(.48)'},{opacity:1,transform:'scale(1.12)',offset:.65},{opacity:1,transform:'scale(1)'}],
+        {duration:popLength,easing:'ease-out',fill:'both'});
+   }
+  });
+  defer(slideLength+mergeLength+popLength,finish);
+ }
+ return {finish,animate:animateBoards};
+}
+const record = JSON.parse(document.getElementById('records').textContent);
+const byId = id => document.getElementById(id);
+const integer = new Intl.NumberFormat('zh-CN');
+const percent = new Intl.NumberFormat('zh-CN', {style:'percent', minimumFractionDigits:2, maximumFractionDigits:2});
+const directions = {up:'↑ 上', down:'↓ 下', left:'← 左', right:'→ 右'};
+const stages = {early:'前期', middle:'中期', late:'后期'};
+const policies = {teacher:'教师模型', official:'官方基线', stock:'原版策略', perturbed:'扰动策略'};
+const gameMotion = createBoardMotion();
+const frames = record.frames;
+let frameIndex = frames.length - 1;
+let before = false;
+let timer = null;
+let previewAction = null;
+
+function drawBoard(host, cells, label, marks = []) {
+  const values = cells.flat();
+  host.replaceChildren(...values.map((value, index) => {
+    const tile = document.createElement('span');
+    tile.className = marks.includes(index) ? 'tile merged' : 'tile';
+    tile.dataset.value = value;
+    tile.textContent = value || '';
+    tile.setAttribute('aria-hidden','true');
+    return tile;
+  }));
+  host.setAttribute('role','img');
+  const rows = [0,4,8,12].map(start => values.slice(start,start+4).map(v => v || '空').join('、'));
+  host.setAttribute('aria-label', label + '。' + rows.join('。'));
+}
+
+function renderProbabilities(frame) {
+  const nodes = Object.entries(directions).map(([key, label]) => {
+    const value = frame.probabilities[key];
+    const line = document.createElement('div');
+    line.className = key === frame.action ? 'prob chosen' : 'prob';
+    const name = document.createElement('span');
+    name.textContent = label;
+    const track = document.createElement('div');
+    track.className = 'track';
+    track.setAttribute('aria-hidden','true');
+    const fill = document.createElement('i');
+    fill.style.width = (value === undefined ? 0 : 100 * value) + '%';
+    track.append(fill);
+    const reading = document.createElement('strong');
+    reading.textContent = value === undefined ? '不可走' : percent.format(value);
+    line.append(name, track, reading);
+    return line;
+  });
+  byId('probabilities').replaceChildren(...nodes);
+}
+
+function renderGame(animate = false) {
+  gameMotion.finish();
+  const frame = frames[frameIndex];
+  const when = before ? '落子前' : '落子后';
+  const board = byId('game-board');
+  drawBoard(board, before ? frame.before : frame.after, '第 ' + frame.turn + ' 步' + when);
+  if (animate && !before) {
+    const step = boardTransition(board, Array.from(board.children), frame.before.flat(), frame.after.flat(),
+      frame.action, frame.spawn[0]*4 + frame.spawn[1]);
+    if (step) gameMotion.animate([step],1);
+  }
+  byId('frame-caption').textContent = '第 ' + frame.turn + ' 步 · ' + when;
+  byId('turn').textContent = frame.turn + ' / ' + record.terminalTurn;
+  byId('score').textContent = integer.format(frame.score-frame.gained) + ' → ' + integer.format(frame.score);
+  byId('decision').textContent = directions[frame.action] + ' · ' + percent.format(frame.probabilities[frame.action]);
+  byId('prev').disabled = frameIndex === 0;
+  byId('next').disabled = frameIndex === frames.length-1;
+  byId('before').setAttribute('aria-pressed',String(before));
+  renderProbabilities(frame);
+}
+
+function stopPlayback() {
+  clearTimeout(timer);
+  timer = null;
+  byId('play').textContent = '从第 284 步播放';
+}
+function advance() {
+  frameIndex += 1;
+  renderGame(true);
+  if (frameIndex < frames.length - 1) timer = setTimeout(advance,950);
+  else stopPlayback();
+}
+byId('play').addEventListener('click', () => {
+  if (timer !== null) {stopPlayback();return;}
+  before = false;
+  frameIndex = 0;
+  renderGame();
+  byId('play').textContent = '暂停播放';
+  timer = setTimeout(advance,950);
+});
+byId('prev').addEventListener('click', () => {stopPlayback();frameIndex -= 1;renderGame();});
+byId('next').addEventListener('click', () => {stopPlayback();frameIndex += 1;renderGame(true);});
+byId('before').addEventListener('click', () => {stopPlayback();before = !before;renderGame();});
+
+for (const other of record.comparison) {
+  const card = document.createElement('div');
+  card.className = 'mini';
+  const board = document.createElement('div');
+  board.className = 'board';
+  drawBoard(board,other.board,other.name+'终局');
+  const label = document.createElement('div');
+  const name = document.createElement('b');
+  name.textContent = other.name;
+  const result = document.createElement('small');
+  result.textContent = '第 ' + other.turn + ' 步终局 · ' + integer.format(other.score) + ' 分';
+  label.append(name,result);
+  card.append(board,label);
+  byId('comparisons').append(card);
+}
+
+const selector = byId('sample');
+for (let index = 0; index < record.samples.length; index += 1) {
+  const option = document.createElement('option');
+  option.value = index;
+  option.textContent = '样本 ' + (index+1) + ' / ' + record.samples.length;
+  selector.append(option);
+}
+selector.value = '1';
+function renderSample() {
+  const sample = record.samples[Number(selector.value)];
+  const preview = previewAction ? slidePlan(sample.board.flat(),previewAction) : null;
+  const caption = preview ? '老师走法预演 · ' + directions[previewAction] + ' · 随机新块尚未生成' : '训练输入盘面';
+  drawBoard(byId('sample-board'),preview ? preview.slid : sample.board,caption,preview?.merges);
+  byId('row').textContent = integer.format(sample.row);
+  byId('stage').textContent = stages[sample.stage] + ' · ' + policies[sample.source_policy];
+  byId('teacher').textContent = sample.best_actions.map(action => directions[action]).join('、');
+  byId('sample-caption').textContent = caption;
+  const actions = [null,...sample.best_actions].map(action => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = action ? '预演 ' + directions[action] : '原始盘面';
+    button.setAttribute('aria-pressed',String(action === previewAction));
+    button.addEventListener('click',() => {
+      previewAction=action;
+      renderSample();
+      byId('teacher-options').querySelector('[aria-pressed="true"]').focus();
+    });
+    return button;
+  });
+  byId('teacher-options').replaceChildren(...actions);
+}
+selector.addEventListener('change',() => {previewAction = null;renderSample();});
+
+function showExample(training) {
+  stopPlayback();
+  gameMotion.finish();
+  byId('game-pane').hidden = training;
+  byId('train-pane').hidden = !training;
+  byId('show-game').setAttribute('aria-pressed',String(!training));
+  byId('show-train').setAttribute('aria-pressed',String(training));
+  byId('evidence-note').textContent = training
+    ? '这 16 张历史样本由已核验的训练集和采样顺序还原。箭头来自老师标签，走法预演使用 2048 合并规则。'
+    : '历史轨迹片段。第 288 步向下时，最右列相邻的两枚 256 合并成 512，得分增加 512。另两盘在此之前已终局。';
+}
+byId('show-game').addEventListener('click',() => showExample(false));
+byId('show-train').addEventListener('click',() => showExample(true));
+document.addEventListener('visibilitychange',() => {if (document.hidden) stopPlayback();});
+renderGame();
+renderSample();
+showExample(false);
+</script>
+</body>
+</html>
