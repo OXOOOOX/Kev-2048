@@ -1,8 +1,8 @@
 # 已完成实验报告归档
 
-本目录收编自本地 `runs/` 中 **19 项已完成正式实验** 的 `REPORT.md`（已移除本机绝对路径，保留全部实验数值、校验结果与 SHA-256 指纹）。
+本目录收编自本地 `runs/` 中 **20 项已完成正式实验** 的 `REPORT.md`（已移除本机绝对路径，保留全部实验数值、校验结果与 SHA-256 指纹）。
 
-> 注：原始运行目录、检查点权重、特征缓存及逐步对局轨迹保留在本地被 `.gitignore` 忽略的 `runs/` 中；短试目录（`*short*`）及仍在运行的 `p15-rl-v3-fork-guardrail-20261204` 未纳入本归档。
+> 注：原始运行目录、检查点权重、特征缓存及逐步对局轨迹保留在本地被 `.gitignore` 忽略的 `runs/` 中；短试目录（`*short*`）未纳入本归档。
 
 | Run ID | 实验报告标题 |
 |---|---|
@@ -25,3 +25,4 @@
 | [rl-grpo-high-tile-20261129](rl-grpo-high-tile-20261129.md) | 纯盲棋在线强化学习报告（rl-grpo-blind-v1） |
 | [p1-rl-grpo-v2-20261202](p1-rl-grpo-v2-20261202.md) | P1 纯盲棋在线强化学习 V2 报告（rl-grpo-v2-fork-gae-v1） |
 | [p2-exit-dagger-r3-20261202](p2-exit-dagger-r3-20261202.md) | P2 ExIt / DAgger-R3 实验报告（p2-exit-dagger-r3-v1） |
+| [p15-rl-v3-fork-guardrail-20261204](p15-rl-v3-fork-guardrail-20261204.md) | V3 纯盲棋在线 RL 报告（方向 1 高占比后期分叉保链 + 方向 2 非对称老师防臭棋护栏） |
