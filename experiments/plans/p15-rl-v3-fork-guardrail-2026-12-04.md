@@ -60,3 +60,12 @@ runs/p15-rl-v3-fork-guardrail-20261204/
 - **Workbench 控制台实测验收（`http://127.0.0.1:8768`）**：
   - `/channels` 自动发现 `p15-rl-v3-short-trial-20261204`（`watch-training-934a1a88cf03a82d`, `status="completed", phase="completed"`）与 `p15-rl-v3-short-err-20261204`（`watch-training-72039ea8bbb63062`, `status="error", phase="error"`）。
   - 浏览器核对完整 2 轮阶段流（`starting -> evaluate -> data_collection(rollout + fork) -> teacher_labeling(blunder-guardrail) -> train_cache -> optimizer -> evaluate -> completed`），点开第 1 轮第 1 步第 1 盘（`[[0,0,0,0],[0,0,0,0],[0,0,0,0],[4,2,2,0]]`）确认更新前候选概率（`up=60.63%, down=null, left=35.42%, right=3.94%`）与动作标签显示完整；错误短试页面正确呈现 `失败 / 执行出错`。
+
+## 6. 正式运行完成记录
+
+- **归档报告**：[p15-rl-v3-fork-guardrail-20261204.md](../reports/p15-rl-v3-fork-guardrail-20261204.md)（运行目录：`runs/p15-rl-v3-fork-guardrail-20261204`）。
+- **审计与隔离**：`audit.json` `passed=true`（`strict_json_files_checked=17`, `strict_jsonl_files_checked=306`, `gameplay_traces_verified=300`, `final_test_seeds_used=0`）。
+- **验证与 150 粒盲测复核结果**：
+  - 最优检查点 `V3_iter-004`：`RL_VAL` 均分 **`5589.73`**（中位 `5594.0`、`256+` `29/30`、`512+` `16/30`、`1024+` `2/30`）。
+  - 150 粒跨开发盲测池：Mean **`4821.52`**、Median **`4348.0`**、`<128 = 2/150 (1.3%)`、`256+ = 131/150 (87.3%)`、`512+ = 67/150 (44.7%)`、`1024+ = 6/150`、D3 Cost **`0.1075 / late 0.0936`**。
+  - 配对对照：vs `P1_iter-001` **`86W–63L–1T`**（`+454.29`, `p=0.0714`）；vs `RL_GRPO_iter4` **`86W–64L–0T`**（`+546.91`, `p=0.0402`）。
