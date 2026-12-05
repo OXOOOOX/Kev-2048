@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "mode": "frozen_encoder_head_only",
+  "data": "runs/preparation-20261123/dataset-v2-curated-2000",
+  "preparation": "runs/preparation-20261123",
+  "base": "assets/qwen-base",
+  "checkpoint": "assets/official-kev",
+  "feature_cache": ".cache/expanded-training-features",
+  "train_file": "train-2000.jsonl",
+  "device": "cuda",
+  "threads": 2,
+  "seed": 96729100,
+  "batch_size": 64,
+  "max_epochs": 30,
+  "patience": 3,
+  "relative_min_delta": 0.005,
+  "weight_decay": 0.02,
+  "grad_clip": 1.0,
+  "max_runtime_seconds": 14400,
+  "trials": [
+    {"id": "lr8e-5-kl015", "learning_rate": 0.00008, "kl_weight": 0.15}
+  ]
+}

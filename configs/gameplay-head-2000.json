@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "preparation": "runs/preparation-20261123",
+  "experiment": "runs/round1-head-2000-20261123",
+  "base": "assets/qwen-base",
+  "official": "assets/official-kev",
+  "device": "cuda",
+  "threads": 2,
+  "requested_batch_size": 8,
+  "feature_lru_size": 8192,
+  "seed_group_size": 8,
+  "max_runtime_seconds": 14400
+}

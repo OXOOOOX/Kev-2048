@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "preparation": "runs/preparation-20261123",
+  "data": "runs/preparation-20261123/dataset-v2",
+  "base": "assets/qwen-base",
+  "checkpoint": "assets/official-kev",
+  "feature_cache": ".cache/expanded-training-features",
+  "cache_run": "runs/round2-head-8000-20261123",
+  "head_reference": "runs/round1-head-2000-20261123",
+  "reference_run": "runs/gameplay-dev-head2000-20261123",
+  "correction_data": "runs/round5-current-kev-2000-20261123/training-data",
+  "b18_run": "runs/round6-b18-20261123",
+  "sizes": [1000, 2000, 4000, 6000, 8000],
+  "device": "cuda",
+  "threads": 2
+}
