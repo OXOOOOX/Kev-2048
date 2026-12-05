@@ -13,7 +13,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .. import improve_lora, native
+from .. import device as device_mod, improve_lora, native
 from ..assets import FILES
 from ..data import digest
 
@@ -73,8 +73,7 @@ class EnhancedPointerHead(nn.Module):
         self.residual_scale = float(residual_scale)
 
         # Isolate initialization RNG so creating H1 never perturbs global sample ordering.
-        cpu_state = torch.random.get_rng_state()
-        cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        rng_state = device_mod.get_rng_state()
         try:
             torch.manual_seed(init_seed)
             self.proj = nn.Linear(input_width, width)
@@ -93,9 +92,7 @@ class EnhancedPointerHead(nn.Module):
             nn.init.zeros_(self.out_proj.weight)
             nn.init.zeros_(self.out_proj.bias)
         finally:
-            torch.random.set_rng_state(cpu_state)
-            if cuda_states is not None:
-                torch.cuda.set_rng_state_all(cuda_states)
+            device_mod.set_rng_state(rng_state)
 
     def base_parameters(self) -> list[nn.Parameter]:
         return list(self.base_head.parameters())
@@ -340,7 +337,8 @@ def load_unmerged_s0(base_dir: Path, s0_dir: Path, device: str = "cuda"):
     """Load Qwen base + official LoRA unmerged in FP32 with S0 head and dropout=0."""
     from .. import round21_lora_fit as fit
 
-    tok, model, meta = improve_lora._unmerged(base_dir.resolve(), s0_dir.resolve())
+    device = device_mod.require_available(device)
+    tok, model, meta = improve_lora._unmerged(base_dir.resolve(), s0_dir.resolve(), device=device)
     fit.no_dropout(model)
     model.lm.gradient_checkpointing_disable()
     return tok, model, meta
@@ -542,6 +540,7 @@ def load_arm_checkpoint(
     from safetensors.torch import load_file
     from .. import round21_lora_fit as fit
 
+    device = device_mod.require_available(device)
     base_dir = Path(base_dir).resolve()
     ckpt_dir = Path(ckpt_dir).resolve()
     ck = Checkpoint(str(ckpt_dir))

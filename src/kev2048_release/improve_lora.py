@@ -16,6 +16,7 @@ import uuid
 import torch
 from torch.nn import functional as F
 
+from . import device as device_mod
 from .assets import FILES, ORIGINAL_DIGESTS
 from .data import digest, write
 from .experiment import assert_prediction_parity, stratified_indices
@@ -63,8 +64,7 @@ def _scratch(folder, name):
 
 
 def _free_cuda():
-    gc.collect()
-    torch.cuda.empty_cache()
+    device_mod.free_memory()
 
 
 def _order(count, epoch):
@@ -168,10 +168,11 @@ def _base_digest(model):
     return result.hexdigest()
 
 
-def _unmerged(base, checkpoint):
+def _unmerged(base, checkpoint, device="cuda"):
     from kev.checkpoint import Checkpoint, LoadOptions
     from safetensors.torch import load_file
 
+    device = device_mod.require_available(device)
     ck = Checkpoint(str(checkpoint))
     meta = copy.copy(ck.meta)
     if (meta.weights, meta.weights_dtype, meta.head_dim, meta.lora, meta.special_embeddings) != (
@@ -179,7 +180,7 @@ def _unmerged(base, checkpoint):
         raise ValueError("Expected the pinned FP32 Kev-0.8B rank-16 architecture")
     ck.meta.base = str(base)
     ck.meta.base_revision = None
-    tok, model = ck.load("cuda", LoadOptions(dtype=torch.float32, merge=False, temperature=1.0))
+    tok, model = ck.load(device, LoadOptions(dtype=torch.float32, merge=False, temperature=1.0))
     model.requires_grad_(False)
     if not _same_state(_adapter_state(model), load_file(checkpoint / "adapter_model.safetensors")):
         raise ValueError("Trainable adapter does not exactly match its warm-start file")

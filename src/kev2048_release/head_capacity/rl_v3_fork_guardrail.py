@@ -26,7 +26,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import numpy as np
 import torch
 
-from .. import improve_lora, native, round21_lora_fit as fit
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
 from ..artifacts import stop_reason as game_stop_reason
 from ..data import digest, write
 from ..game import Game, flatten, legal, nested, slide
@@ -450,12 +450,13 @@ def collect_v3_rollouts_and_forks(
     reservoir: list[dict[str, Any]],
     step_cap: int = GAME_CAP,
     infer_batch_size: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Collect full rollouts with V3 snake-chain reward, fit cross-fitted ValueCritic + GAE,
     then run late-focused state-forked counterfactual rollouts (with CRN) while merged model stays loaded.
     """
-    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device="cuda", merge_adapter=True)
+    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device=device, merge_adapter=True)
     fit.no_dropout(reloaded.model)
     reloaded.model.eval().requires_grad_(False)
 
@@ -585,7 +586,7 @@ def collect_v3_rollouts_and_forks(
             term_weight=term_weight,
             init_critic_state=init_critic_state,
             seed=TRAIN_SEED + iter_idx * 101,
-            device="cuda",
+            device=device,
         )
         for tr in transitions:
             tr["advantage_gae"] = float(tr["advantage"])
@@ -706,7 +707,7 @@ def collect_v3_rollouts_and_forks(
             if horizon_bootstrap_pending:
                 boot_rows = [{"board": cb, "valid_moves": cv} for _, _, _, cb, cv in horizon_bootstrap_pending]
                 _, boot_h = _predict_logits_and_hdecide(reloaded, boot_rows, batch_size=max(32, infer_batch_size))
-                boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device="cuda")
+                boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device=device)
                 for (f_idx, a_idx, rewards, _, _), bv in zip(horizon_bootstrap_pending, boot_vs, strict=True):
                     ret = float(bv)
                     for rw in reversed(rewards):
@@ -781,10 +782,11 @@ def run_ppo_v3_iteration(
     opt_state_path: Path,
     trial_label: str = TRIAL_LABEL,
     min_steps_before_kl_stop: int = 24,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Run one V3 PPO epoch with persistent AdamW and asymmetric blunder guardrail."""
-    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt)
+    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt, device=device)
     try:
         fit.no_dropout(model)
         dropout_checked = assert_all_dropout_zero(model)
@@ -807,15 +809,14 @@ def run_ppo_v3_iteration(
             for st_dict in opt.state.values():
                 for k, v in st_dict.items():
                     if isinstance(v, torch.Tensor):
-                        st_dict[k] = v.to("cuda")
+                        st_dict[k] = v.to(device)
             adam_restored = True
 
         n_rows = len(train_records)
         steps_in_iter = max(1, n_rows // batch_size)
         encoded_all = [native.record(tok, model, tr) for tr in train_records[: steps_in_iter * batch_size]]
 
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        device_mod.reset_peak_memory_stats(device)
 
         running_loss_sum = 0.0
         kl_window: list[float] = []
@@ -909,7 +910,9 @@ def run_ppo_v3_iteration(
                     active_micro = mb
                     last_exc = None
                     break
-                except torch.OutOfMemoryError as exc:
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    if not device_mod.is_oom_error(exc):
+                        raise
                     last_exc = exc
                     opt.zero_grad(set_to_none=True)
                     improve_lora._free_cuda()
@@ -954,7 +957,7 @@ def run_ppo_v3_iteration(
             if len(kl_window) > 16:
                 kl_window.pop(0)
 
-            peak_vram = float(torch.cuda.max_memory_allocated() / (1024**3)) if torch.cuda.is_available() else 0.0
+            peak_vram = device_mod.peak_memory_gb(device)
             _append_jsonl(
                 run_root / "train.jsonl",
                 {
@@ -1044,6 +1047,7 @@ def run_ppo_v3_iteration(
         ckpt_dir=Path(ckpt_info["path"]),
         probe_rows=probe_rows,
         in_memory_logits=mem_probe_logits,
+        device=device,
     )
     return {
         "iter": iter_idx,
@@ -1077,6 +1081,8 @@ def _run_v3_rep150(
     best_label: str,
     best_ckpt: Path,
     run_id: str,
+    device: str = "cuda",
+    teacher_dir: Path = TEACHER_DIR,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Evaluate best V3 checkpoint on 150-seed cross-cohort dev pool vs R2, RL_GRPO_iter4, and P1_iter-001."""
@@ -1116,11 +1122,12 @@ def _run_v3_rep150(
             cap=GAME_CAP,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
+            device=device,
             watch=None,
         )
         cand_pairs[cname] = [(e, rep_dir) for e in eps]
 
-    teacher3 = Teacher(TEACHER_DIR, depth=3)
+    teacher3 = Teacher(teacher_dir, depth=3)
     pooled_p1 = [p for c in cohorts for p in p1_pairs[c]]
     pooled_iter4 = [p for c in cohorts for p in iter4_pairs[c]]
     pooled_r2 = [p for c in cohorts for p in r2_pairs[c]]
@@ -1196,8 +1203,10 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
             progress.emit_data_collection(step=1, total=2, stage="v3-simulate-error", complete_games=1, requested_games=2)
             raise RuntimeError("Deliberate error injection for V3 workbench error-state verification")
 
+    device = device_mod.require_available(getattr(args, "device", "cuda"))
+    teacher_dir = Path(getattr(args, "teacher_dir", str(TEACHER_DIR)))
     _check_disk_free(MIN_FREE_BYTES_STOP, "rl-v3-start")
-    _configure_runtime(TRAIN_SEED)
+    _configure_runtime(TRAIN_SEED, device=device)
     code_hashes = _snapshot_v3_code(run_root)
 
     resolved_init, init_hashes = _resolve_init_ckpt(Path(args.init_ckpt))
@@ -1263,11 +1272,13 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
             if isinstance(rec.get("iter"), int):
                 existing_epochs[int(rec["iter"])] = rec
 
-    env_info = _collect_environment()
+    env_info = _collect_environment(device=device)
     resolved_cfg = {
         "schema_version": 1,
         "protocol_id": PROTOCOL_ID,
         "run_id": run_id,
+        "device": device,
+        "teacher_dir": str(teacher_dir),
         "short_trial": bool(args.short_trial),
         "init_ckpt": str(resolved_init),
         "init_hashes": init_hashes,
@@ -1276,6 +1287,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": False,
         "deterministic_algorithms": True,
+        "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
         "lora_dropout_forced": 0.0,
         "iters": iters,
         "seeds_per_iter": seeds_per_iter,
@@ -1327,6 +1339,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 stage_name="v3-val-base",
                 cap=val_cap,
+                device=device,
             )
             ep0 = {
                 "iter": 0,
@@ -1385,6 +1398,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 reservoir=reservoir,
                 step_cap=rollout_cap,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
             init_critic_state = collected["critic_state"]
@@ -1427,7 +1441,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
             unique_to_guard = list(selected_full) + list(collected["fork_records"])
             guard_stats = _attach_asymmetric_teacher_guardrail(
                 unique_to_guard,
-                teacher_dir=TEACHER_DIR,
+                teacher_dir=teacher_dir,
                 cost_threshold=float(args.blunder_cost_threshold),
                 late_depth=int(args.late_depth),
                 guardrail_weight_full=float(args.guardrail_weight_full),
@@ -1458,6 +1472,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 iter_idx=iter_idx,
                 ref_ckpt=resolved_init,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
 
@@ -1484,6 +1499,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 opt_state_path=opt_state_path,
                 trial_label=str(args.trial_label),
                 min_steps_before_kl_stop=min_steps_kl_stop,
+                device=device,
                 watch=progress,
             )
             global_step_offset += int(ppo_stats["steps_completed"])
@@ -1502,6 +1518,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 stage_name=f"v3-val-iter{iter_idx}",
                 cap=val_cap,
+                device=device,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -1569,16 +1586,19 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 best_label=f"V3_{best_rec['checkpoint_id']}",
                 best_ckpt=Path(best_rec["checkpoint_dir"]),
                 run_id=run_id,
+                device=device,
+                teacher_dir=teacher_dir,
                 watch=progress,
             )
 
         # Write REPORT.md
+        det_label = "MPS FP32 (warn_only)" if device == "mps" else f"{device.upper()} FP32 确定性"
         lines = [
             f"# V3 纯盲棋在线 RL 报告（方向 1 高占比后期分叉保链 + 方向 2 非对称老师防臭棋护栏）",
             "",
             f"- 运行目录：`{run_root}`",
             f"- 模式：`{'short-trial' if args.short_trial else 'formal-v3'}`",
-            f"- 起点与 KL 锚点：`{resolved_init}`（原生 Prompt + `canonBL`，0 Afterstate，0 搜索，CUDA FP32 确定性）",
+            f"- 起点与 KL 锚点：`{resolved_init}`（原生 Prompt + `canonBL`，0 Afterstate，0 搜索，{det_label}）",
             "- `final_test_seeds_used = 0`",
             "",
             "## 1. 逐轮采样、分叉占比、护栏与 `RL_VAL_SEEDS` 验证曲线",
@@ -1754,6 +1774,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-trial", action="store_true")
     p.add_argument("--simulate-error", action="store_true")
     p.add_argument("--skip-rep150", action="store_true")
+    p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
+    p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
     return p
 
 

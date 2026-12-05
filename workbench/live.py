@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 # Use the already published game rules without requiring Torch for monitor-only mode.
 sys.path.insert(0, str(ROOT / 'src'))
+from kev2048_release.assets import base_weight_path
 from kev2048_release.game import DIRS, Game, legal, nested
 from play_session import PlayRequestError, PlaySession
 from replay_library import ReplayLibrary
@@ -1292,6 +1293,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ('/events','/channels/events','/play/events'):
             super().log_message(pattern,*args)
 
+def verify_live_console_pins(base, checkpoint, base_files, checkpoint_files):
+    """Verify pinned base and checkpoint artifacts, accepting single-shard base weight names."""
+    for folder, pins in ((base, base_files), (checkpoint, checkpoint_files)):
+        folder = Path(folder)
+        for artifact, pin in pins.items():
+            try:
+                path = base_weight_path(folder) if artifact == 'model.safetensors' else folder / artifact
+            except FileNotFoundError:
+                return f'Missing or not pinned: {artifact}'
+            if not path.is_file() or digest(path) != pin:
+                return f'Missing or not pinned: {artifact}'
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, help='Listen port (default 8765, 0 selects a free port)')
@@ -1353,10 +1368,9 @@ def main():
         'config.json':'b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204',
         **{k:v for k,v in checkpoint_files.items() if k.startswith('tokenizer')},
     }
-    for folder, pins in ((args.base,base_files),(args.checkpoint,checkpoint_files)):
-        for artifact, pin in pins.items():
-            if not (folder/artifact).is_file() or digest(folder/artifact) != pin:
-                parser.error(f'Missing or not pinned: {artifact}')
+    pin_error = verify_live_console_pins(args.base, args.checkpoint, base_files, checkpoint_files)
+    if pin_error is not None:
+        parser.error(pin_error)
     app = Live(lambda: native_loader(args), args.out, profiles[sha], sha)
     serve(args,app,watches)
 

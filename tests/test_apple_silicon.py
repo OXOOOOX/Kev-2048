@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / "workbench"))
 
 import torch
 
-from kev2048_release import artifacts, device as device_mod, feature_cache, native
-from kev2048_release.assets import FILES
+from kev2048_release import artifacts, assets, device as device_mod, feature_cache, native
+from kev2048_release.assets import BASE_DIGEST, FILES, ORIGINAL_DIGESTS, base_weight_path
 from kev2048_release.cli import cli_parser
 from kev2048_release.data import digest, write
 from kev2048_release.teacher import REVISION, library_info
@@ -304,6 +304,165 @@ class AppleSiliconTests(unittest.TestCase):
             with patch.object(play_models, "load_plan", return_value=fake_plan):
                 found = play_models.teacher_setup(root, prep)
             self.assertEqual(found, (tdir, 3))
+
+    def test_single_shard_base_weight_compatibility_across_assets_and_workbench(self):
+        import argparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "qwen-base"
+            ckpt = root / "official-kev"
+            base.mkdir()
+            ckpt.mkdir()
+
+            shard_bytes = b"fake-qwen-base-weights"
+            shard = base / "model.safetensors-00001-of-00001.safetensors"
+            shard.write_bytes(shard_bytes)
+            shard_sha = digest(shard)
+            self.assertEqual(base_weight_path(base), shard)
+
+            legacy = base / "model.safetensors"
+            legacy.write_bytes(b"legacy-weights")
+            self.assertEqual(base_weight_path(base), legacy)
+            legacy.unlink()
+
+            empty_dir = root / "empty-base"
+            empty_dir.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                base_weight_path(empty_dir)
+
+            # assets.fetch accepts model.safetensors-00001-of-00001.safetensors
+            (ckpt / "head.pt").write_bytes(b"head")
+            for name in FILES:
+                (ckpt / name).write_bytes(name.encode("utf-8"))
+            fake_orig = {name: digest(ckpt / name) for name in ("head.pt", "adapter_model.safetensors", "tokenizer.json")}
+
+            def fake_snapshot(repo_id, **kwargs):
+                return kwargs["local_dir"]
+
+            with patch.object(assets, "BASE_DIGEST", shard_sha), \
+                 patch.object(assets, "ORIGINAL_DIGESTS", fake_orig), \
+                 patch.dict(sys.modules, {"huggingface_hub": types.SimpleNamespace(snapshot_download=fake_snapshot)}):
+                fetched = assets.fetch(root)
+            self.assertEqual(fetched["base"], str(base))
+
+            # workbench/play_models.py verify_pins + ModelLibrary._assets_present / _lora_base_present
+            for name, content in (("config.json", b"cfg"), ("tokenizer.json", b"tok"), ("tokenizer_config.json", b"tcfg")):
+                (base / name).write_bytes(content)
+            base_pins = {
+                "model.safetensors": shard_sha,
+                "config.json": digest(base / "config.json"),
+                "tokenizer.json": digest(base / "tokenizer.json"),
+                "tokenizer_config.json": digest(base / "tokenizer_config.json"),
+            }
+            play_models.verify_pins(base, base_pins)
+            with patch.dict(play_models.BASE_PINS, base_pins, clear=True):
+                lib = play_models.ModelLibrary(
+                    argparse.Namespace(base=base, checkpoint=ckpt, device="cpu", teacher_preparation=None),
+                    root / "runs",
+                )
+                self.assertTrue(lib._assets_present())
+                self.assertTrue(lib._lora_base_present())
+
+            # workbench/live.py verify_live_console_pins accepts single-shard filename
+            ckpt_pins = {name: digest(ckpt / name) for name in FILES}
+            self.assertIsNone(workbench_live.verify_live_console_pins(base, ckpt, base_pins, ckpt_pins))
+            self.assertIn("model.safetensors", workbench_live.verify_live_console_pins(empty_dir, ckpt, base_pins, ckpt_pins))
+
+    def test_v3_fork_guardrail_lora_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "runs"
+            run_dir = runs / "p15-rl-v3-fork-guardrail-20261204"
+            ckpt = run_dir / "checkpoints" / "iter-004"
+            ckpt.mkdir(parents=True)
+            (run_dir / "audit.json").write_text(json.dumps({"passed": True, "final_test_seeds_used": 0}), encoding="utf-8")
+            (ckpt / "head.pt").write_bytes(b"v3-head")
+            (ckpt / "adapter_model.safetensors").write_bytes(b"v3-adapter")
+            for name, content in (("adapter_config.json", b"ac"), ("tokenizer.json", b"tj"), ("tokenizer_config.json", b"tc")):
+                (ckpt / name).write_bytes(content)
+            hashes = {name: digest(ckpt / name) for name in ("head.pt", *FILES)}
+            (run_dir / "checkpoints" / "manifest.json").write_text(
+                json.dumps({"checkpoints": {"iter-004": {"hashes": hashes}}}),
+                encoding="utf-8",
+            )
+            (run_dir / "rep150-summary.json").write_text(
+                json.dumps({
+                    "stats": {"V3_iter-004": {"n_games": 150, "mean_score": 4100.0}},
+                    "cohorts": {"fresh50": {"n": 50, "cand_mean": 4200.0}},
+                }),
+                encoding="utf-8",
+            )
+            fake_ckpt_pins = {
+                "adapter_config.json": hashes["adapter_config.json"],
+                "tokenizer.json": hashes["tokenizer.json"],
+                "tokenizer_config.json": hashes["tokenizer_config.json"],
+            }
+            with patch.dict(play_models.CHECKPOINT_PINS, fake_ckpt_pins):
+                found = play_models.lora_candidate_models(runs)
+            self.assertIn("v3-fork-guardrail-iter4", found)
+            spec = found["v3-fork-guardrail-iter4"]
+            self.assertEqual(spec["prompt_mode"], "native")
+            self.assertEqual(spec["evaluation"]["latest"]["games"], 150)
+            self.assertAlmostEqual(spec["evaluation"]["latest"]["mean_score"], 4100.0)
+
+    def test_head_capacity_mps_helpers_and_cli_defaults(self):
+        from kev2048_release.head_capacity import (
+            continue30,
+            online_rl_grpo,
+            rl_grpo_v2,
+            rl_replication_150,
+            rl_v3_fork_guardrail,
+        )
+
+        # Device memory & RNG helpers
+        device_mod.reset_peak_memory_stats("cpu")
+        self.assertEqual(device_mod.peak_memory_gb("cpu"), 0.0)
+        with patch.object(device_mod, "is_available", side_effect=lambda d: d in ("cpu", "mps")), \
+             patch.object(torch.mps, "current_allocated_memory", return_value=2 * 1024**3, create=True), \
+             patch.object(torch.mps, "driver_allocated_memory", return_value=3 * 1024**3, create=True):
+            self.assertAlmostEqual(device_mod.peak_memory_gb("mps"), 3.0)
+        rng_state = device_mod.get_rng_state()
+        device_mod.set_rng_state(rng_state)
+
+        with patch.object(device_mod, "is_available", side_effect=lambda d: d in ("cpu", "mps")), \
+             patch.object(torch.mps, "recommended_max_memory", return_value=24 * 1024**3, create=True):
+            self.assertEqual(rl_grpo_v2._critic_device("mps"), torch.device("mps"))
+            env = continue30._collect_environment(device="mps")
+            self.assertEqual(env["device"], "mps")
+            self.assertIsNone(env["cuda_version"])
+            self.assertFalse(env["numeric_settings"]["tf32_matmul"])
+
+        self.assertTrue(device_mod.is_oom_error(RuntimeError("MPS backend out of memory")))
+        self.assertTrue(device_mod.is_oom_error(RuntimeError("CUDA out of memory")))
+        self.assertFalse(device_mod.is_oom_error(RuntimeError("boom")))
+
+        from kev2048_release.artifacts import load_plan_seeds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            plan_obj = {
+                "teacher_dir": "C:\\\\foreign\\\\teacher-build-v2",
+                "teacher_manifest_sha256": "0" * 64,
+                "implementation_sha256": {"game.py": "1" * 64},
+                "seeds": {"final_test": [1, 2, 3]},
+            }
+            write(pdir / "plan.json", plan_obj)
+            write(pdir / "plan-lock.json", {"plan_sha256": digest(pdir / "plan.json")})
+            loaded = load_plan_seeds(pdir)
+            self.assertEqual(loaded["seeds"]["final_test"], [1, 2, 3])
+            write(pdir / "plan.json", {**plan_obj, "seeds": {"final_test": [1, 2, 4]}})
+            with self.assertRaises(ValueError):
+                load_plan_seeds(pdir)
+
+        for mod in (online_rl_grpo, rl_grpo_v2, rl_replication_150, rl_v3_fork_guardrail):
+            default_args = mod.build_arg_parser().parse_args(["--out", "runs/tmp"])
+            self.assertEqual(default_args.device, "cuda")
+            self.assertTrue(default_args.teacher_dir.endswith("teacher-build-v2"))
+            mps_args = mod.build_arg_parser().parse_args(
+                ["--out", "runs/tmp", "--device", "mps", "--teacher-dir", ".cache/teacher-build-mac"]
+            )
+            self.assertEqual(mps_args.device, "mps")
+            self.assertEqual(mps_args.teacher_dir, ".cache/teacher-build-mac")
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .. import improve_lora, native, round21_lora_fit as fit
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
 from ..artifacts import identity, load_plan, stop_reason as game_stop_reason
 from ..data import digest, read, write
 from ..game import Game, flatten, legal, nested, slide
@@ -121,18 +121,19 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
 }
 
 _RUNTIME_CONFIGURED = False
+_RUNTIME_DEVICE: str | None = None
 
 
-def _configure_runtime(seed: int) -> None:
-    global _RUNTIME_CONFIGURED
-    if not _RUNTIME_CONFIGURED:
-        native.configure(SimpleNamespace(device="cuda", threads=2))
+def _configure_runtime(seed: int, device: str = "cuda") -> None:
+    global _RUNTIME_CONFIGURED, _RUNTIME_DEVICE
+    device = device_mod.require_available(device)
+    if not _RUNTIME_CONFIGURED or _RUNTIME_DEVICE != device:
+        native.configure(SimpleNamespace(device=device, threads=2))
         _RUNTIME_CONFIGURED = True
+        _RUNTIME_DEVICE = device
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    device_mod.manual_seed(device, seed)
 
 
 def _snapshot_ablation_code(run_root: Path, argv: list[str] | None = None) -> dict[str, str]:
@@ -1034,6 +1035,7 @@ def _play_rowcol_over_seeds(
     n_pause: int = N_PAUSE_DEFAULT,
     cap: int = GAME_CAP,
     infer_batch_size: int = INFER_BATCH_GAMEPLAY,
+    device: str = "cuda",
     watch: HeadCapacityWatch | None = None,
 ) -> list[dict[str, Any]]:
     moves_dir = games_dir / "moves"
@@ -1053,7 +1055,7 @@ def _play_rowcol_over_seeds(
     if needed:
         if watch is not None:
             watch.emit("gameplay", "running", stage=arm_label, games=len(seeds) - len(needed), total_games=len(seeds))
-        reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device="cuda", merge_adapter=False)
+        reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device=device, merge_adapter=False)
         merged_applied = _merge_reloaded_for_fast_fp32_inference(reloaded)
         t_arm0 = time.perf_counter()
         active: dict[int, dict[str, Any]] = {}

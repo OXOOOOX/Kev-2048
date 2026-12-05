@@ -17,7 +17,7 @@ import re
 import threading
 import time
 
-from kev2048_release.assets import BASE_DIGEST, FILES, ORIGINAL_DIGESTS
+from kev2048_release.assets import BASE_DIGEST, BASE_WEIGHT_CANDIDATES, FILES, ORIGINAL_DIGESTS, base_weight_path
 from kev2048_release.data import digest
 from kev2048_release import device as device_mod
 from kev2048_release.game import legal, nested
@@ -89,10 +89,17 @@ def _read_document(path):
     return value
 
 
+def _resolve_pin_path(folder, name):
+    folder = Path(folder)
+    if name == "model.safetensors":
+        return base_weight_path(folder)
+    return folder / name
+
+
 def verify_pins(folder, pins):
     folder = Path(folder)
     for name, sha in pins.items():
-        if digest(folder / name) != sha:
+        if digest(_resolve_pin_path(folder, name)) != sha:
             raise ValueError(f"Local model checksum mismatch: {name}")
 
 
@@ -547,6 +554,18 @@ _LORA_MODEL_SPECS = (
                         "PureAux_fromR2_1ep", "50 粒开发盲测"),
         "training_summary": "从 DAgger-BL R2 微调：保留原生提示词，仅在训练期外挂 Aux 世界模型头，零推理开销。",
     },
+    {
+        "id": "v3-fork-guardrail-iter4",
+        "name": "RL-V3 冠军 · iter-004",
+        "run_name": "p15-rl-v3-fork-guardrail-20261204",
+        "checkpoint_rel": "checkpoints/iter-004",
+        "hash_source": ("manifest", "iter-004"),
+        "prompt_mode": "native",
+        "n_pause": 0,
+        "n_think": 0,
+        "eval_source": ("rep150_direct", "p15-rl-v3-fork-guardrail-20261204/rep150-summary.json", "V3_iter-004"),
+        "training_summary": "从 P1_iter-001 热启动的 V3 纯盲棋在线 RL 冠军（高占比后期分叉保链 + 非对称老师防臭棋护栏，全 24 层 LoRA，D4 底左规范化，零搜索）。",
+    },
 )
 
 
@@ -571,6 +590,15 @@ def _lora_checkpoint_pins(run_dir, entry):
         if not isinstance(row, dict):
             return None
         hashes = (row.get("ppo_stats") or {}).get("checkpoint_hashes")
+        return dict(hashes) if isinstance(hashes, dict) else None
+    if source[0] == "manifest":
+        try:
+            doc = read_json(run_dir / "checkpoints" / "manifest.json")
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        ckpts = doc.get("checkpoints") if isinstance(doc.get("checkpoints"), dict) else {}
+        entry_meta = ckpts.get(source[1]) if isinstance(ckpts.get(source[1]), dict) else {}
+        hashes = entry_meta.get("hashes")
         return dict(hashes) if isinstance(hashes, dict) else None
     if source[0] == "artifacts":
         try:
@@ -629,6 +657,29 @@ def _lora_evaluation(runs, run_dir, entry):
             if latest is not None:
                 return {"latest": latest, "overall": {"games": latest["games"], "mean_score": latest["mean_score"]},
                         "batches": [latest]}
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        return None
+    if kind == "rep150_direct":
+        rep_path, arm_key = runs / spec[1], spec[2]
+        try:
+            doc = read_json(rep_path)
+            astat = (doc.get("stats") or {}).get(arm_key) or {}
+            latest = _eval_batch("150 粒跨开发池复核", astat.get("n_games"), astat.get("mean_score"))
+            if latest is not None:
+                batches = []
+                cohort_labels = (("rl_blind50", "RL-Blind 50 粒"), ("blind50", "Blind 50 粒"), ("fresh50", "Fresh 50 粒"))
+                cohorts = doc.get("cohorts") or {}
+                for ckey, clabel in cohort_labels:
+                    cstats = cohorts.get(ckey) or {}
+                    item = _eval_batch(clabel, cstats.get("n"), cstats.get("cand_mean"))
+                    if item is not None:
+                        batches.append(item)
+                return {
+                    "latest": latest,
+                    "overall": {"games": latest["games"], "mean_score": latest["mean_score"]},
+                    "batches": batches or [latest],
+                }
         except (OSError, ValueError, json.JSONDecodeError):
             pass
         return None
@@ -813,15 +864,23 @@ class ModelLibrary:
         self._catalog_stamp = None
         self.refresh(force=True)
 
+    def _base_files_present(self, base):
+        for name in BASE_PINS:
+            if name == "model.safetensors":
+                if not any((base / cand).is_file() for cand in BASE_WEIGHT_CANDIDATES):
+                    return False
+            elif not (base / name).is_file():
+                return False
+        return True
+
     def _assets_present(self):
         base = Path(self.args.base)
         checkpoint = Path(self.args.checkpoint)
-        return (all((base / name).is_file() for name in BASE_PINS)
+        return (self._base_files_present(base)
                 and all((checkpoint / name).is_file() for name in CHECKPOINT_PINS))
 
     def _lora_base_present(self):
-        base = Path(self.args.base)
-        return all((base / name).is_file() for name in BASE_PINS)
+        return self._base_files_present(Path(self.args.base))
 
     def _public_models(self, candidates, teacher_spec, evaluations, lora_candidates=None):
         with self._lock:
@@ -897,6 +956,7 @@ class ModelLibrary:
         names = (*_PUBLISHED_FILES, "resolved-config.json", "calibration.json",
                  "gameplay/result.json", "gameplay/resolved-config.json",
                  "audit.json", "epochs.jsonl", "artifacts.sha256.json",
+                 "checkpoints/manifest.json", "rep150-summary.json",
                  "blind50-summary.json", "replication-150-summary.json",
                  "blind-gameplay50-summary.json", "confirm50-summary.json")
         paths = {path for name in names for path in runs.glob("*/" + name)}

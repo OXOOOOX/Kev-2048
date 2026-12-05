@@ -39,6 +39,16 @@ def load_plan(out):
     return plan
 
 
+def load_plan_seeds(out):
+    """Load and lock-verify a preparation plan's seed splits across hosts without machine-local paths."""
+    out = Path(out)
+    plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+    lock = json.loads((out / "plan-lock.json").read_text(encoding="utf-8"))
+    if digest(out / "plan.json") != lock["plan_sha256"]:
+        raise ValueError("Preparation plan changed; use a new run directory")
+    return plan
+
+
 def completed_trial(path, run_identity):
     path = Path(path)
     report_path = path / "result.json"

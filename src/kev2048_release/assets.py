@@ -14,6 +14,15 @@ ORIGINAL_DIGESTS={
     'tokenizer.json':'06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523',
 }
 BASE_DIGEST='c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c'
+BASE_WEIGHT_CANDIDATES=('model.safetensors','model.safetensors-00001-of-00001.safetensors')
+
+def base_weight_path(base_dir):
+    base=Path(base_dir)
+    for name in BASE_WEIGHT_CANDIDATES:
+        candidate=base/name
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Missing base weight file in {base}: expected one of {BASE_WEIGHT_CANDIDATES}")
 
 def fetch(root):
     from huggingface_hub import snapshot_download
@@ -22,5 +31,5 @@ def fetch(root):
     snapshot_download(KEV_REPO,revision=KEV_REV,local_dir=kev,allow_patterns=['head.pt',*FILES])
     for n,sha in ORIGINAL_DIGESTS.items():
         if digest(kev/n)!=sha:raise ValueError('Pinned Kev asset digest mismatch: '+n)
-    if digest(base/'model.safetensors')!=BASE_DIGEST:raise ValueError('Pinned base weight digest mismatch')
+    if digest(base_weight_path(base))!=BASE_DIGEST:raise ValueError('Pinned base weight digest mismatch')
     return {'base':str(base),'checkpoint':str(kev)}

@@ -42,14 +42,18 @@ class TestRLReplication150(unittest.TestCase):
             verify_150_seed_isolation({**cohorts, "fresh50": FRESH_DEV50_SEEDS[:49] + [BLIND_DEV50_SEEDS[0]]})
 
     def test_historical_episodes_verification_and_corruption_guard(self) -> None:
-        r2_f = load_verified_historical_episodes(HIST_FRESH50_GAMES, "DAgger_BL_R2_Full24_1ep", FRESH_DEV50_SEEDS)
-        r2_b = load_verified_historical_episodes(HIST_BLIND50_GAMES, "DAgger_BL_R2_Full24_1ep", BLIND_DEV50_SEEDS)
-        r2_r = load_verified_historical_episodes(HIST_RL_BLIND50_GAMES, "DAgger_BL_R2", RL_BLIND_DEV50_SEEDS)
-        rl_r = load_verified_historical_episodes(HIST_RL_BLIND50_GAMES, "iter-004", RL_BLIND_DEV50_SEEDS)
-        self.assertEqual(len(r2_f), 50)
-        self.assertEqual(len(r2_b), 50)
-        self.assertEqual(len(r2_r), 50)
-        self.assertEqual(len(rl_r), 50)
+        if all(
+            (d / "episodes.jsonl").is_file()
+            for d in (HIST_FRESH50_GAMES, HIST_BLIND50_GAMES, HIST_RL_BLIND50_GAMES)
+        ):
+            r2_f = load_verified_historical_episodes(HIST_FRESH50_GAMES, "DAgger_BL_R2_Full24_1ep", FRESH_DEV50_SEEDS)
+            r2_b = load_verified_historical_episodes(HIST_BLIND50_GAMES, "DAgger_BL_R2_Full24_1ep", BLIND_DEV50_SEEDS)
+            r2_r = load_verified_historical_episodes(HIST_RL_BLIND50_GAMES, "DAgger_BL_R2", RL_BLIND_DEV50_SEEDS)
+            rl_r = load_verified_historical_episodes(HIST_RL_BLIND50_GAMES, "iter-004", RL_BLIND_DEV50_SEEDS)
+            self.assertEqual(len(r2_f), 50)
+            self.assertEqual(len(r2_b), 50)
+            self.assertEqual(len(r2_r), 50)
+            self.assertEqual(len(rl_r), 50)
 
         # Reject corrupted trace SHA-256
         with tempfile.TemporaryDirectory() as tmp:

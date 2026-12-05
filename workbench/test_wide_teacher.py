@@ -15,7 +15,12 @@ else:
     from wide_teacher import PlayTeacher, _legal_slides, _search
 
 
-NATIVE = Path(__file__).resolve().parents[1] / ".cache" / "teacher-build-v2"
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE = (
+    ROOT / ".cache" / "teacher-build-mac"
+    if sys.platform == "darwin" and (ROOT / ".cache" / "teacher-build-mac").is_dir()
+    else ROOT / ".cache" / "teacher-build-v2"
+)
 
 
 def _native_teacher_available():

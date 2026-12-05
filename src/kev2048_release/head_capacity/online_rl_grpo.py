@@ -21,8 +21,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from .. import improve_lora, native, round21_lora_fit as fit
-from ..artifacts import identity, load_plan, stop_reason as game_stop_reason
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
+from ..artifacts import identity, load_plan_seeds, stop_reason as game_stop_reason
 from ..data import digest, write
 from ..game import Game, legal, nested, slide
 from ..teacher import Teacher
@@ -114,7 +114,7 @@ def verify_rl_seed_isolation(
     plan_dir: Path = DEFAULT_PLAN_DIR,
 ) -> dict[str, Any]:
     """Verify RL train/val/blind splits are pairwise disjoint and 100% isolated from final_test & prior runs."""
-    plan = load_plan(plan_dir)
+    plan = load_plan_seeds(plan_dir)
     final_seeds = [int(s) for s in plan["seeds"]["final_test"]]
     if len(final_seeds) != 500 or identity(final_seeds) != FINAL_TEST_IDENTITY:
         raise RuntimeError("Sealed final_test split verification failed")
@@ -467,10 +467,11 @@ def collect_grouped_rollouts(
     reward_mode: str = "standard",
     step_cap: int = GAME_CAP,
     infer_batch_size: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Collect M x G stochastic rollouts in canonBL frame using merged FP32 batched inference."""
-    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device="cuda", merge_adapter=True)
+    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device=device, merge_adapter=True)
     fit.no_dropout(reloaded.model)
     reloaded.model.eval().requires_grad_(False)
 
@@ -598,6 +599,7 @@ def compute_ref_logits(
     prompt_mode: str = "native",
     n_pause: int = 0,
     infer_batch_size: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> None:
     """Attach frozen reference-policy logits to each selected transition."""
@@ -609,7 +611,7 @@ def compute_ref_logits(
             watch.emit_cache(split=f"iter-{iter_idx}-ref-logits", done=n, total=n)
         return
 
-    reloaded = load_arm_checkpoint(BASE_DIR, ref_ckpt, device="cuda", merge_adapter=True)
+    reloaded = load_arm_checkpoint(BASE_DIR, ref_ckpt, device=device, merge_adapter=True)
     fit.no_dropout(reloaded.model)
     reloaded.model.eval().requires_grad_(False)
     try:
@@ -642,9 +644,10 @@ def verify_checkpoint_reload_parity(
     in_memory_logits: list[list[float]],
     prompt_mode: str = "native",
     n_pause: int = 0,
+    device: str = "cuda",
 ) -> dict[str, Any]:
     """Verify saved checkpoint matches in-memory FP32 unmerged AND merged inference with zero argmax flips."""
-    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device="cuda", merge_adapter=False)
+    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device=device, merge_adapter=False)
     try:
         actual_base = improve_lora._base_digest(reloaded.model)
         if actual_base != EXPECTED_BASE_SHA256:
@@ -720,10 +723,11 @@ def run_ppo_iteration(
     n_pause: int = 0,
     trial_label: str = TRIAL_LABEL,
     min_steps_before_kl_stop: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
-    """Run one PPO epoch over selected transitions on GPU in strict FP32 and save next checkpoint."""
-    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt)
+    """Run one PPO epoch over selected transitions on accelerator in strict FP32 and save next checkpoint."""
+    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt, device=device)
     try:
         fit.no_dropout(model)
         dropout_checked = assert_all_dropout_zero(model)
@@ -747,8 +751,7 @@ def run_ppo_iteration(
             for tr in transitions[: steps_in_iter * batch_size]
         ]
 
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        device_mod.reset_peak_memory_stats(device)
 
         running_loss_sum = 0.0
         kl_window: list[float] = []
@@ -824,7 +827,9 @@ def run_ppo_iteration(
                     active_micro = mb
                     last_exc = None
                     break
-                except torch.OutOfMemoryError as exc:
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    if not device_mod.is_oom_error(exc):
+                        raise
                     last_exc = exc
                     opt.zero_grad(set_to_none=True)
                     improve_lora._free_cuda()
@@ -869,7 +874,7 @@ def run_ppo_iteration(
             if len(kl_window) > 16:
                 kl_window.pop(0)
 
-            peak_vram = float(torch.cuda.max_memory_allocated() / (1024**3)) if torch.cuda.is_available() else 0.0
+            peak_vram = device_mod.peak_memory_gb(device)
             _append_jsonl(
                 run_root / "train.jsonl",
                 {
@@ -957,6 +962,7 @@ def run_ppo_iteration(
         in_memory_logits=mem_probe_logits,
         prompt_mode=prompt_mode,
         n_pause=n_pause,
+        device=device,
     )
     return {
         "iter": iter_idx,
@@ -992,6 +998,7 @@ def _evaluate_greedy_cohort(
     prompt_mode: str = "native",
     n_pause: int = 0,
     cap: int = GAME_CAP,
+    device: str = "cuda",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if prompt_mode == "rowcol_pause4":
         episodes = _play_rowcol_over_seeds(
@@ -1003,6 +1010,7 @@ def _evaluate_greedy_cohort(
             n_pause=n_pause,
             cap=cap,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
+            device=device,
             watch=None,
         )
     else:
@@ -1017,6 +1025,7 @@ def _evaluate_greedy_cohort(
             cap=cap,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
+            device=device,
             watch=None,
         )
     stats = compute_rich_arm_stats(episodes, games_dir, canonical_bl=True)
@@ -1284,8 +1293,10 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             progress.emit_data_collection(step=1, total=2, stage="simulate-error-rollout", complete_games=1, requested_games=2)
             raise RuntimeError("Deliberate error injection for workbench error-state verification")
 
+    device = device_mod.require_available(getattr(args, "device", "cuda"))
+    teacher_dir = Path(getattr(args, "teacher_dir", str(TEACHER_DIR)))
     _check_disk_free(MIN_FREE_BYTES_STOP, "rl-grpo-start")
-    _configure_runtime(TRAIN_SEED)
+    _configure_runtime(TRAIN_SEED, device=device)
     code_hashes = _snapshot_rl_code(run_root)
 
     resolved_init, init_hashes = _resolve_init_ckpt(Path(args.init_ckpt))
@@ -1355,11 +1366,13 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
         for rec in _strict_parse_jsonl(epochs_file):
             existing_epochs[int(rec["iter"])] = rec
 
-    env_info = _collect_environment()
+    env_info = _collect_environment(device=device)
     resolved_cfg = {
         "schema_version": 1,
         "protocol_id": PROTOCOL_ID,
         "run_id": run_id,
+        "device": device,
+        "teacher_dir": str(teacher_dir),
         "short_trial": bool(args.short_trial),
         "init_ckpt": str(resolved_init),
         "init_hashes": init_hashes,
@@ -1372,6 +1385,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": False,
         "deterministic_algorithms": True,
+        "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
         "lora_dropout_forced": 0.0,
         "iters": iters,
         "seeds_per_iter": seeds_per_iter,
@@ -1409,6 +1423,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
                 cap=val_cap,
+                device=device,
             )
             ep0 = {
                 "iter": 0,
@@ -1457,6 +1472,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 reward_mode=reward_mode,
                 step_cap=rollout_cap,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
             adv_stats = compute_grpo_rtg_advantages(episodes, transitions, gamma=float(args.gamma))
@@ -1476,6 +1492,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
 
@@ -1501,6 +1518,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 n_pause=n_pause,
                 trial_label=trial_label,
                 min_steps_before_kl_stop=min_steps_kl_stop,
+                device=device,
                 watch=progress,
             )
             global_step_offset += int(ppo_stats["steps_completed"])
@@ -1521,6 +1539,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
                 cap=val_cap,
+                device=device,
             )
 
             ep_scores = [e["score"] for e in episodes]
@@ -1599,6 +1618,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="blind50-ref",
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
+                device=device,
             )
             rl_eps, rl_stats = _evaluate_greedy_cohort(
                 arm_label=best_iter["checkpoint_id"],
@@ -1609,9 +1629,10 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="blind50-rl-best",
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
+                device=device,
             )
             paired = compute_paired_final_stats(rl_eps, r2_eps, f"{best_iter['checkpoint_id']}_vs_{ref_arm_label}")
-            teacher = Teacher(str(TEACHER_DIR))
+            teacher = Teacher(str(teacher_dir))
             teacher_traces = {
                 ref_arm_label: _trace_teacher_stage_metrics(games_dir=blind_dir, episodes=r2_eps, teacher=teacher),
                 best_iter["checkpoint_id"]: _trace_teacher_stage_metrics(
@@ -1687,6 +1708,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-stop", type=float, default=0.12)
     p.add_argument("--gamma", type=float, default=0.98)
     p.add_argument("--skip-blind50", action="store_true")
+    p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
+    p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
     return p
 
 

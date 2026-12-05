@@ -25,7 +25,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import numpy as np
 import torch
 
-from .. import improve_lora, native, round21_lora_fit as fit
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
 from ..artifacts import identity, stop_reason as game_stop_reason
 from ..data import digest, read, write
 from ..game import Game, legal, nested, slide
@@ -81,26 +81,16 @@ DATASET_ID = "train-20000"
 TRAIN_SEED = 96730100
 
 
-def _collect_environment() -> dict[str, Any]:
+def _collect_environment(device: str = "cuda") -> dict[str, Any]:
     from importlib.metadata import PackageNotFoundError, version
 
+    device = device_mod.normalize_device(device)
     pkgs = {}
     for name in ("torch", "transformers", "peft", "kev", "safetensors", "numpy", "pydantic"):
         try:
             pkgs[name] = version(name)
         except PackageNotFoundError:
             pkgs[name] = None
-    props = torch.cuda.get_device_properties(0)
-    try:
-        driver = subprocess.run(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=3,
-        ).stdout.strip()
-    except Exception:
-        driver = None
     try:
         git_head = subprocess.run(
             ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -108,34 +98,72 @@ def _collect_environment() -> dict[str, Any]:
     except Exception:
         git_head = None
 
-    return {
+    runtime = device_mod.runtime_identity(device)
+    numeric = {
+        "weights_dtype": "float32",
+        "forward_dtype": "float32",
+        "grad_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "cache_dtype": "float32",
+        "autocast": False,
+        "dropout": 0.0,
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": bool(runtime.get("deterministic_warn_only", False)),
+    }
+    base = {
         "schema_version": 1,
         "captured_at": now_iso(),
+        "device": device,
         "os": platform.platform(),
         "python": sys.version,
         "packages": pkgs,
         "git_head": git_head,
         "git_dirty_workspace": True,
-        "gpu_name": props.name,
-        "gpu_total_vram_bytes": int(props.total_memory),
-        "gpu_compute_capability": [props.major, props.minor],
-        "cuda_version": torch.version.cuda,
-        "cudnn_version": torch.backends.cudnn.version(),
-        "nvidia_driver": driver,
         "cpu_count": os.cpu_count(),
-        "numeric_settings": {
-            "weights_dtype": "float32",
-            "forward_dtype": "float32",
-            "grad_dtype": "float32",
-            "optimizer_dtype": "float32",
-            "cache_dtype": "float32",
-            "tf32_matmul": torch.backends.cuda.matmul.allow_tf32,
-            "tf32_cudnn": torch.backends.cudnn.allow_tf32,
-            "autocast": False,
-            "dropout": 0.0,
-            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-        },
     }
+
+    if device == "cuda" and torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        try:
+            driver = subprocess.run(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            ).stdout.strip()
+        except Exception:
+            driver = None
+        numeric["tf32_matmul"] = torch.backends.cuda.matmul.allow_tf32
+        numeric["tf32_cudnn"] = torch.backends.cudnn.allow_tf32
+        base.update(
+            {
+                "gpu_name": props.name,
+                "gpu_total_vram_bytes": int(props.total_memory),
+                "gpu_compute_capability": [props.major, props.minor],
+                "cuda_version": torch.version.cuda,
+                "cudnn_version": torch.backends.cudnn.version(),
+                "nvidia_driver": driver,
+                "numeric_settings": numeric,
+            }
+        )
+        return base
+
+    numeric["tf32_matmul"] = False
+    numeric["tf32_cudnn"] = False
+    base.update(
+        {
+            "gpu_name": runtime.get("chip") if device == "mps" else platform.processor() or "cpu",
+            "gpu_total_vram_bytes": runtime.get("mps_recommended_max_bytes") if device == "mps" else None,
+            "gpu_compute_capability": None,
+            "cuda_version": None,
+            "cudnn_version": None,
+            "nvidia_driver": None,
+            "runtime": runtime,
+            "numeric_settings": numeric,
+        }
+    )
+    return base
 
 
 def _rng_state_summary(

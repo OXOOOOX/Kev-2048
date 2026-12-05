@@ -6,6 +6,7 @@ commands such as ``verify-data`` continue to run without ML dependencies.
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import os
 import platform
@@ -93,6 +94,115 @@ def empty_cache(device: str) -> None:
     mps = getattr(torch, "mps", None)
     if mps is not None and hasattr(mps, "empty_cache"):
         mps.empty_cache()
+
+
+def free_memory(device: str | None = None) -> None:
+    """Run garbage collection and release cached memory on the target or active accelerator."""
+    gc.collect()
+    if device is not None:
+        empty_cache(device)
+        return
+    import torch
+
+    if torch.cuda.is_available():
+        empty_cache("cuda")
+    if is_available("mps"):
+        empty_cache("mps")
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """Return True when exc represents a CUDA or Apple Silicon MPS out-of-memory failure."""
+    import torch
+
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in ("out of memory", "mps backend out of memory"))
+    return False
+
+
+def reset_peak_memory_stats(device: str) -> None:
+    """Reset peak device memory tracking where supported (CUDA)."""
+    device = normalize_device(device)
+    if device != "cuda":
+        return
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+def peak_memory_gb(device: str) -> float:
+    """Return peak/current accelerator memory usage in GiB for CUDA or Apple Silicon MPS."""
+    device = normalize_device(device)
+    import torch
+
+    if device == "cuda":
+        if torch.cuda.is_available():
+            return float(torch.cuda.max_memory_allocated() / (1024**3))
+        return 0.0
+    if device == "mps":
+        mps = getattr(torch, "mps", None)
+        if mps is not None:
+            values = []
+            for fn_name in ("current_allocated_memory", "driver_allocated_memory"):
+                fn = getattr(mps, fn_name, None)
+                if callable(fn):
+                    try:
+                        values.append(int(fn()))
+                    except Exception:
+                        pass
+            if values:
+                return float(max(values) / (1024**3))
+        rss = rss_bytes()
+        return float(rss / (1024**3)) if rss is not None else 0.0
+    return 0.0
+
+
+def manual_seed(device: str, seed: int) -> None:
+    """Seed PyTorch CPU and active accelerator RNGs."""
+    device = normalize_device(device)
+    import torch
+
+    torch.manual_seed(seed)
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    elif device == "mps":
+        mps = getattr(torch, "mps", None)
+        if mps is not None and hasattr(mps, "manual_seed"):
+            mps.manual_seed(seed)
+
+
+def get_rng_state() -> dict:
+    """Snapshot CPU, CUDA, and MPS RNG states for isolated initialization."""
+    import torch
+
+    state = {
+        "cpu": torch.random.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "mps": None,
+    }
+    mps = getattr(torch, "mps", None)
+    if is_available("mps") and mps is not None and hasattr(mps, "get_rng_state"):
+        try:
+            state["mps"] = mps.get_rng_state()
+        except Exception:
+            state["mps"] = None
+    return state
+
+
+def set_rng_state(state: dict) -> None:
+    """Restore CPU, CUDA, and MPS RNG states captured by get_rng_state()."""
+    import torch
+
+    torch.random.set_rng_state(state["cpu"])
+    if state.get("cuda") is not None:
+        torch.cuda.set_rng_state_all(state["cuda"])
+    if state.get("mps") is not None:
+        mps = getattr(torch, "mps", None)
+        if mps is not None and hasattr(mps, "set_rng_state"):
+            mps.set_rng_state(state["mps"])
 
 
 def configure_runtime(device: str, threads: int, seed: int = 96729100) -> dict:

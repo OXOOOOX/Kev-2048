@@ -20,7 +20,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
 
-from .. import improve_lora, native, round21_lora_fit as fit
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
 from ..artifacts import identity, load_plan, stop_reason as game_stop_reason
 from ..data import digest, read, write
 from ..game import Game, legal, nested, slide
@@ -222,6 +222,7 @@ def _play_arm_over_seeds_ab(
     cap: int = GAME_CAP,
     infer_batch_size: int = INFER_BATCH_GAMEPLAY,
     merge_for_inference: bool = True,
+    device: str = "cuda",
     watch: HeadCapacityWatch | None = None,
 ) -> list[dict[str, Any]]:
     """Run resumable lockstep-batched FP32 gameplay across seeds with optional D4 BL canonicalization."""
@@ -242,7 +243,8 @@ def _play_arm_over_seeds_ab(
     if needed:
         if watch is not None:
             watch.emit("gameplay", "running", stage=stage_name, games=len(seeds) - len(needed), total_games=len(seeds))
-        reloaded = load_flex_checkpoint(BASE_DIR, ckpt_dir, device="cuda")
+        device = device_mod.require_available(device)
+        reloaded = load_flex_checkpoint(BASE_DIR, ckpt_dir, device=device)
         merged_applied = _merge_reloaded_for_fast_fp32_inference(reloaded) if merge_for_inference else False
         t_arm0 = time.perf_counter()
 
@@ -342,7 +344,7 @@ def _play_arm_over_seeds_ab(
                             [{"board": b, "valid_moves": o} for b, o in zip(boards, opts_list, strict=True)],
                             batch_size=infer_batch_size,
                         )
-                    torch.cuda.synchronize()
+                    device_mod.sync(device)
                     batch_dt = time.perf_counter() - t_i0
                 except Exception as exc:
                     for seed, _, _ in ready_items:

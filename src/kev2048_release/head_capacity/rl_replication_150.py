@@ -15,7 +15,8 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import numpy as np
 
-from ..artifacts import identity, load_plan
+from .. import device as device_mod
+from ..artifacts import identity, load_plan_seeds
 from ..data import digest, read, write
 from ..teacher import Teacher
 from ..training_progress import TrainingProgress
@@ -74,7 +75,7 @@ def verify_150_seed_isolation(
     plan_dir: Path = DEFAULT_PLAN_DIR,
 ) -> dict[str, Any]:
     """Ensure replication cohorts are pairwise disjoint and 100% isolated from final_test & RL train seeds."""
-    plan = load_plan(plan_dir)
+    plan = load_plan_seeds(plan_dir)
     final_seeds = [int(s) for s in plan["seeds"]["final_test"]]
     if len(final_seeds) != 500 or identity(final_seeds) != FINAL_TEST_IDENTITY:
         raise RuntimeError("Sealed final_test split verification failed")
@@ -353,8 +354,10 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
     run_root.mkdir(parents=True, exist_ok=True)
     run_id = run_root.name
 
+    device = device_mod.require_available(getattr(args, "device", "cuda"))
+    teacher_dir = Path(getattr(args, "teacher_dir", str(TEACHER_DIR)))
     _check_disk_free(MIN_FREE_BYTES_STOP, "rl-rep150-start")
-    _configure_runtime(RUNTIME_SEED)
+    _configure_runtime(RUNTIME_SEED, device=device)
     code_hashes = _snapshot_rep_code(run_root)
 
     _, r2_hashes = _resolve_init_ckpt(DEFAULT_R2_CKPT)
@@ -383,7 +386,8 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
     }
     seed_iso = verify_150_seed_isolation(cohorts_seeds)
 
-    write(run_root / "environment.json", _collect_environment())
+    env_info = _collect_environment(device=device)
+    write(run_root / "environment.json", env_info)
     (run_root / "data").mkdir(parents=True, exist_ok=True)
     write(run_root / "data/manifest.json", {"schema_version": 1, "protocol_id": PROTOCOL_ID, **seed_iso})
     write(
@@ -392,11 +396,14 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             "schema_version": 1,
             "protocol_id": PROTOCOL_ID,
             "run_id": run_id,
+            "device": device,
+            "teacher_dir": str(teacher_dir),
             "short_trial": bool(args.short_trial),
             "dtype": "float32",
             "tf32": False,
             "autocast": False,
             "deterministic_algorithms": True,
+            "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
             "canonical_bl": True,
             "r2_ckpt": str(DEFAULT_R2_CKPT.resolve()),
             "r2_hashes": r2_hashes,
@@ -408,7 +415,7 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     n_new_total = len(fresh_seeds) + len(blind_seeds)
-    teacher = Teacher(str(TEACHER_DIR))
+    teacher = Teacher(str(teacher_dir))
 
     with TrainingProgress(run_root) as progress:
         progress.emit_data_collection(
@@ -435,6 +442,7 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             cap=play_cap,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
+            device=device,
             watch=None,
         )
         progress.emit_data_collection(
@@ -458,6 +466,7 @@ def run_replication_150(args: argparse.Namespace) -> dict[str, Any]:
             cap=play_cap,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
+            device=device,
             watch=None,
         )
         progress.emit_data_collection(
@@ -542,6 +551,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True)
     p.add_argument("--iter4-ckpt", default=str(DEFAULT_ITER4_CKPT))
     p.add_argument("--short-trial", action="store_true")
+    p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
+    p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
     return p
 
 

@@ -26,7 +26,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .. import improve_lora, native, round21_lora_fit as fit
+from .. import device as device_mod, improve_lora, native, round21_lora_fit as fit
 from ..artifacts import identity, load_plan, stop_reason as game_stop_reason
 from ..data import digest, write
 from ..game import Game, legal, nested, slide
@@ -151,6 +151,11 @@ def _snapshot_v2_code(run_root: Path, argv: list[str] | None = None) -> dict[str
     return snapshot_code(run_root, code_files, cmd)
 
 
+def _critic_device(device: str) -> torch.device:
+    resolved = device_mod.normalize_device(device)
+    return torch.device(resolved if device_mod.is_available(resolved) else "cpu")
+
+
 def _fit_value_head_on_tensors(
     x_train: torch.Tensor,
     y_train: torch.Tensor,
@@ -163,7 +168,7 @@ def _fit_value_head_on_tensors(
     device: str = "cuda",
 ) -> tuple[ValueCriticHead, float, float]:
     """Fit a standardized ValueCriticHead on pre-extracted h_decide vectors (<1s on GPU)."""
-    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    dev = _critic_device(device)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
 
@@ -200,7 +205,7 @@ def _fit_value_head_on_tensors(
 
 @torch.no_grad()
 def _predict_value_head(head: ValueCriticHead, x: torch.Tensor, y_mean: float, y_std: float, device: str = "cuda") -> np.ndarray:
-    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    dev = _critic_device(device)
     head.to(dev).eval()
     preds: list[np.ndarray] = []
     for start in range(0, int(x.shape[0]), 512):
@@ -572,12 +577,13 @@ def collect_full_and_forked_rollouts(
     init_critic_state: dict[str, torch.Tensor] | None,
     step_cap: int = GAME_CAP,
     infer_batch_size: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Collect full rollouts (capturing h_decide in the same pass), fit cross-fitted ValueCritic + GAE,
     then run state-forked counterfactual rollouts on critical mid/late boards while merged model stays loaded.
     """
-    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device="cuda", merge_adapter=True)
+    reloaded = load_arm_checkpoint(BASE_DIR, ckpt_dir, device=device, merge_adapter=True)
     fit.no_dropout(reloaded.model)
     reloaded.model.eval().requires_grad_(False)
 
@@ -700,7 +706,7 @@ def collect_full_and_forked_rollouts(
             term_weight=term_weight,
             init_critic_state=init_critic_state,
             seed=TRAIN_SEED + iter_idx * 101,
-            device="cuda",
+            device=device,
         )
         critic_state_cpu = {k: v.detach().cpu().clone() for k, v in full_critic.state_dict().items()}
 
@@ -803,7 +809,7 @@ def collect_full_and_forked_rollouts(
             if horizon_bootstrap_pending:
                 boot_rows = [{"board": cb, "valid_moves": cv} for _, _, _, cb, cv in horizon_bootstrap_pending]
                 _, boot_h = _predict_logits_and_hdecide(reloaded, boot_rows, batch_size=max(32, infer_batch_size))
-                boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device="cuda")
+                boot_vs = _predict_value_head(full_critic, boot_h, full_ym, full_ys, device=device)
                 for (f_idx, a_idx, rewards, _, _), bv in zip(horizon_bootstrap_pending, boot_vs, strict=True):
                     ret = float(bv)
                     for rw in reversed(rewards):
@@ -865,6 +871,7 @@ def attach_ref_logits(
     iter_idx: int,
     ref_ckpt: Path,
     infer_batch_size: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> None:
     """Attach frozen reference-policy logits (anchor checkpoint) to every training record."""
@@ -876,7 +883,7 @@ def attach_ref_logits(
             watch.emit_cache(split=f"iter-{iter_idx}-ref-logits", done=n, total=n)
         return
 
-    reloaded = load_arm_checkpoint(BASE_DIR, ref_ckpt, device="cuda", merge_adapter=True)
+    reloaded = load_arm_checkpoint(BASE_DIR, ref_ckpt, device=device, merge_adapter=True)
     fit.no_dropout(reloaded.model)
     reloaded.model.eval().requires_grad_(False)
     try:
@@ -927,10 +934,11 @@ def run_ppo_v2_iteration(
     opt_state_path: Path,
     trial_label: str = TRIAL_LABEL,
     min_steps_before_kl_stop: int = 32,
+    device: str = "cuda",
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Run one PPO-v2 epoch (mixed GAE + State-Forked All-Action PPO) with persistent AdamW state."""
-    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt)
+    tok, model, meta = improve_lora._unmerged(BASE_DIR, cur_ckpt, device=device)
     try:
         fit.no_dropout(model)
         dropout_checked = assert_all_dropout_zero(model)
@@ -953,15 +961,14 @@ def run_ppo_v2_iteration(
             for st_dict in opt.state.values():
                 for k, v in st_dict.items():
                     if isinstance(v, torch.Tensor):
-                        st_dict[k] = v.to("cuda")
+                        st_dict[k] = v.to(device)
             adam_restored = True
 
         n_rows = len(train_records)
         steps_in_iter = max(1, n_rows // batch_size)
         encoded_all = [native.record(tok, model, tr) for tr in train_records[: steps_in_iter * batch_size]]
 
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        device_mod.reset_peak_memory_stats(device)
 
         running_loss_sum = 0.0
         kl_window: list[float] = []
@@ -1049,7 +1056,9 @@ def run_ppo_v2_iteration(
                     active_micro = mb
                     last_exc = None
                     break
-                except torch.OutOfMemoryError as exc:
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    if not device_mod.is_oom_error(exc):
+                        raise
                     last_exc = exc
                     opt.zero_grad(set_to_none=True)
                     improve_lora._free_cuda()
@@ -1096,7 +1105,7 @@ def run_ppo_v2_iteration(
             if len(kl_window) > 16:
                 kl_window.pop(0)
 
-            peak_vram = float(torch.cuda.max_memory_allocated() / (1024**3)) if torch.cuda.is_available() else 0.0
+            peak_vram = device_mod.peak_memory_gb(device)
             _append_jsonl(
                 run_root / "train.jsonl",
                 {
@@ -1192,6 +1201,7 @@ def run_ppo_v2_iteration(
         ckpt_dir=Path(ckpt_info["path"]),
         probe_rows=probe_rows,
         in_memory_logits=mem_probe_logits,
+        device=device,
     )
     return {
         "iter": iter_idx,
@@ -1278,6 +1288,7 @@ def _evaluate_greedy_seeds(
     run_id: str,
     stage_name: str,
     cap: int = GAME_CAP,
+    device: str = "cuda",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     episodes = _play_arm_over_seeds_ab(
         arm_label=arm_label,
@@ -1290,6 +1301,7 @@ def _evaluate_greedy_seeds(
         cap=cap,
         infer_batch_size=INFER_BATCH_GAMEPLAY,
         merge_for_inference=True,
+        device=device,
         watch=None,
     )
     stats = compute_rich_arm_stats(episodes, games_dir, canonical_bl=True)
@@ -1302,6 +1314,8 @@ def _run_150_replication(
     best_label: str,
     best_ckpt: Path,
     run_id: str,
+    device: str = "cuda",
+    teacher_dir: Path = TEACHER_DIR,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Evaluate best P1 checkpoint on the 150-seed cross-cohort dev pool against verified RL_GRPO_iter4 & DAgger_BL_R2."""
@@ -1338,11 +1352,12 @@ def _run_150_replication(
             cap=GAME_CAP,
             infer_batch_size=INFER_BATCH_GAMEPLAY,
             merge_for_inference=True,
+            device=device,
             watch=None,
         )
         cand_pairs[cname] = [(e, rep_dir) for e in eps]
 
-    teacher = Teacher(TEACHER_DIR, depth=3)
+    teacher = Teacher(teacher_dir, depth=3)
     pooled_iter4 = [p for c in cohorts for p in iter4_pairs[c]]
     pooled_r2 = [p for c in cohorts for p in r2_pairs[c]]
     pooled_cand = [p for c in cohorts for p in cand_pairs[c]]
@@ -1595,8 +1610,10 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
             progress.emit_data_collection(step=1, total=2, stage="simulate-error-rollout", complete_games=1, requested_games=2)
             raise RuntimeError("Deliberate error injection for P1 workbench error-state verification")
 
+    device = device_mod.require_available(getattr(args, "device", "cuda"))
+    teacher_dir = Path(getattr(args, "teacher_dir", str(TEACHER_DIR)))
     _check_disk_free(MIN_FREE_BYTES_STOP, "p1-rl-v2-start")
-    _configure_runtime(TRAIN_SEED)
+    _configure_runtime(TRAIN_SEED, device=device)
     code_hashes = _snapshot_v2_code(run_root)
 
     resolved_init, init_hashes = _resolve_init_ckpt(Path(args.init_ckpt))
@@ -1664,11 +1681,13 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
             elif rec.get("iter") == "swa":
                 existing_swa = rec
 
-    env_info = _collect_environment()
+    env_info = _collect_environment(device=device)
     resolved_cfg = {
         "schema_version": 1,
         "protocol_id": PROTOCOL_ID,
         "run_id": run_id,
+        "device": device,
+        "teacher_dir": str(teacher_dir),
         "short_trial": bool(args.short_trial),
         "init_ckpt": str(resolved_init),
         "init_hashes": init_hashes,
@@ -1677,6 +1696,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": False,
         "deterministic_algorithms": True,
+        "deterministic_warn_only": bool(env_info["numeric_settings"].get("deterministic_warn_only", False)),
         "lora_dropout_forced": 0.0,
         "iters": iters,
         "seeds_per_iter": seeds_per_iter,
@@ -1719,6 +1739,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 stage_name="rl-val-base",
                 cap=val_cap,
+                device=device,
             )
             ep0 = {
                 "iter": 0,
@@ -1776,6 +1797,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 init_critic_state=init_critic_state,
                 step_cap=rollout_cap,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
             init_critic_state = collected["critic_state"]
@@ -1804,6 +1826,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 iter_idx=iter_idx,
                 ref_ckpt=resolved_init,
                 infer_batch_size=32,
+                device=device,
                 watch=progress,
             )
 
@@ -1829,6 +1852,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 opt_state_path=opt_state_path,
                 trial_label=str(args.trial_label),
                 min_steps_before_kl_stop=min_steps_kl_stop,
+                device=device,
                 watch=progress,
             )
             global_step_offset += int(ppo_stats["steps_completed"])
@@ -1847,6 +1871,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 stage_name=f"rl-val-iter{iter_idx}",
                 cap=val_cap,
+                device=device,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -1921,6 +1946,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 stage_name="rl-val-swa",
                 cap=val_cap,
+                device=device,
             )
             swa_rec = {
                 "iter": "swa",
@@ -1964,6 +1990,8 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 best_label=f"P1_{best_rec['checkpoint_id']}",
                 best_ckpt=Path(best_rec["checkpoint_dir"]),
                 run_id=run_id,
+                device=device,
+                teacher_dir=teacher_dir,
                 watch=progress,
             )
 
@@ -2020,6 +2048,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-trial", action="store_true")
     p.add_argument("--simulate-error", action="store_true")
     p.add_argument("--skip-rep150", action="store_true")
+    p.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
+    p.add_argument("--teacher-dir", type=str, default=str(TEACHER_DIR))
     return p
 
 
