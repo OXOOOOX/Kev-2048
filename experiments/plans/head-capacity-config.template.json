@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "is_template": true,
+  "purpose": "Training handoff specification; not an implemented CLI configuration",
+  "plan_date": "2026-11-24",
+  "plan_path": "experiments/plans/head-capacity-2026-11-24.md",
+  "logging_contract_path": "experiments/plans/head-capacity-logging.md",
+  "run_id": null,
+  "output_directory": null,
+  "base": {
+    "path": "assets/qwen-base",
+    "repo": "Qwen/Qwen3.5-0.8B-Base",
+    "revision": "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68"
+  },
+  "official_adapter": {
+    "path": "assets/official-kev",
+    "revision": "9a45d25eb2ab761841196625383fa1dff0e56c1e",
+    "trainable": false
+  },
+  "initial_checkpoint": {
+    "path": "runs/round21-lora-fp32-4k-20261124/initial",
+    "head_file_sha256": "5bbd7adb62d7e31a74234a4da3ec108ada0e536e96dbfebd83aff72bdb34c3e4"
+  },
+  "training_seeds": [96730100, 96730101],
+  "new_branch_init_seed_offset": 10000,
+  "data": {
+    "legacy_4000_path": "runs/round14-keep-teacher-128-20261124/data/train.jsonl",
+    "legacy_4000_sha256": "311bbe349d63acd6121db8aa939051343b70343df512e96d3c485ad015e7cdc2",
+    "minimum_scale_ladder": [4000, 8000, 20000],
+    "conditional_next_scale": 50000,
+    "independent_start_at_each_scale": true,
+    "teacher_depth": 3,
+    "teacher_identity": null,
+    "new_16000_source_stage_quotas": {
+      "teacher_ordinary": {"early": 4000, "middle": 3200, "late": 800},
+      "s0_ordinary": {"early": 2400, "middle": 1600, "late": 800},
+      "s0_high_cost": {"early": 1600, "middle": 1600, "late": 0}
+    },
+    "max_new_rows_per_episode": 128,
+    "ordinary_minimum_ply_spacing": 4,
+    "resolved_manifest_path": null,
+    "resolved_manifest_sha256": null
+  },
+  "arms": {
+    "H0": {"head_lr": 0.00002, "expected_trainable_parameters": 524800},
+    "H1": {
+      "head_lr": 0.00002,
+      "new_branch_lr": 0.0001,
+      "expected_trainable_parameters": 4203521,
+      "input": "full_final_hidden_sequence",
+      "input_width": 1024,
+      "width": 512,
+      "layers": 1,
+      "attention_heads": 8,
+      "ffn_width": 2048,
+      "activation": "gelu",
+      "norm_first": true,
+      "batch_first": true,
+      "layer_norm_eps": 0.00001,
+      "dropout": 0,
+      "mask": "padding_only",
+      "extra_learned_position_or_type_embedding": false,
+      "readout": "layernorm_then_linear_at_legal_option_end_positions",
+      "final_readout_zero_initialized": true,
+      "composition": "old_pointer_logits_plus_residual_logits"
+    },
+    "U1": {
+      "head_lr": 0.00002,
+      "base_layer_lr": 0.000002,
+      "unfrozen_base_layer_indices": [23],
+      "train_lora": false,
+      "expected_trainable_parameters": 18877440,
+      "runtime_path": null
+    }
+  },
+  "optimization": {
+    "optimizer": "AdamW",
+    "betas": [0.9, 0.999],
+    "eps": 0.00000001,
+    "weight_decay": 0.02,
+    "effective_batch_size": 16,
+    "microbatch_preference": [16, 8, 4],
+    "actual_microbatch": null,
+    "gradient_clip_norm": 1,
+    "loss": "negative_log_probability_mass_on_teacher_best_action_set",
+    "kl_weight": 0,
+    "action_cost_weight": 0,
+    "stage_weighting": false,
+    "hard_replay": false,
+    "initial_epoch_block": 5,
+    "conditional_epoch_endpoints": [10, 20],
+    "lr_multiplier": "max(0.1,min(1.0,sqrt(1250/t))) for optimizer update t starting at 1",
+    "reset_optimizer_at_new_dataset_scale": true,
+    "reset_optimizer_on_epoch_extension": false,
+    "common_exposure_checkpoint_updates": [1250],
+    "row_order_function": "round21_lora_fit.order(n,train_seed,epoch)"
+  },
+  "numeric_path": {
+    "weights": "float32",
+    "forward": "float32",
+    "loss": "float32",
+    "cache": "float32",
+    "autocast": false,
+    "tf32": false,
+    "dropout": 0,
+    "silent_cpu_fallback": false
+  },
+  "decision_rules": {
+    "selection_metric": "fast_dev_mean_cost",
+    "selection_tie_epsilon": 0.000001,
+    "selection_tie_breakers": ["severe_count", "teacher_ce_mean", "optimizer_step"],
+    "first_block_reference": "S0",
+    "later_block_reference": "best_candidate_before_current_block",
+    "growth_alternatives": [
+      {"cost_absolute_decrease_min": 0.005, "severe_increase_max": 1},
+      {"severe_decrease_min": 2, "cost_increase_max": 0.002}
+    ],
+    "one_time_epoch5_extension_without_dev_growth": {
+      "train_probe_ce_relative_decrease_from_S0_min": 0.02,
+      "dev_cost_increase_from_S0_max": 0.02,
+      "extend_to_epoch": 10
+    },
+    "epoch10_to20_requires_dev_growth": true,
+    "extension_patience_complete_epochs": 5,
+    "do_not_apply_patience_to_initial_5_epochs": true,
+    "complete_initial_5_epochs_at_all_minimum_scales_if_engineering_valid": true,
+    "full_dev_game_screen_alternatives": [
+      {"cost_absolute_decrease_min": 0.01, "severe_increase_max": 0},
+      {"severe_decrease_min": 4, "cost_increase_max": 0}
+    ],
+    "full_dev_early_and_middle_cost_increase_max": 0.02,
+    "scale_growth_alternatives": [
+      {"cost_absolute_decrease_min": 0.005, "severe_increase_max": 0},
+      {"severe_decrease_min": 4, "cost_increase_max": 0}
+    ],
+    "stop_auto_scaling_after_20000_if_last_two_scale_transitions_have_no_growth": true,
+    "game10_mean_score_relative_gain_min": 0.05,
+    "game10_require_paired_wins_more_than_losses": true,
+    "game10_require_reach_counts_not_worse_for_tiles": [256, 512]
+  },
+  "evaluation": {
+    "fast_dev_rows": 128,
+    "fast_dev_stage_counts": {"early": 56, "middle": 48, "late": 24},
+    "full_dev_rows": 512,
+    "full_dev_stage_counts": {"early": 224, "middle": 192, "late": 96},
+    "dev_min_source_episodes": 64,
+    "dev_max_rows_per_episode": 8,
+    "historical_dev_rows": 256,
+    "train_probe_rows": 128,
+    "train_probe_hard_rows": 64,
+    "primary_metric": "teacher_normalized_cost_with_best_set_zeroed",
+    "severe_normalized_min": 0.5,
+    "severe_raw_gap_cutoffs": {"early": 9186.25, "middle": 31651.5},
+    "severe_for_unmapped_stage": null,
+    "fast_dev_every_epochs": 1,
+    "game_screen_seed_count": 10,
+    "game_fresh_confirmation_seed_count": 30,
+    "game_cap": 5000,
+    "stop_on_target": null,
+    "game_policy": "legal_argmax_temperature_1_no_teacher_search",
+    "game_seed_manifest": null,
+    "final_test_seed_source": "runs/preparation-20261123/plan.json:seeds.final_test",
+    "final_test_seed_identity": "e42cf2e5a4d946c0b057304b97a8d2405a494cbcce1d8d4ef652001c889b932d",
+    "final_test_seeds_used": 0
+  },
+  "logging": {
+    "train_every_optimizer_updates": 25,
+    "extra_first_updates": [1, 2, 3],
+    "recovery_checkpoint_every_updates": 100,
+    "keep_recovery_slots": 2,
+    "user_progress_interval_seconds": 600,
+    "warmup_updates": 5,
+    "timed_updates": 20,
+    "initial_parity_rows": 32,
+    "maximum_probability_error": 0.0001,
+    "allowed_initial_action_flips": 0
+  },
+  "execution": {
+    "entrypoint": null,
+    "command": null,
+    "code_files_and_sha256": null,
+    "environment_manifest": null,
+    "trainable_parameter_manifest": null,
+    "decision_rule_version": "head-capacity-2026-11-24-v1",
+    "status": "template_requires_resolution"
+  }
+}
