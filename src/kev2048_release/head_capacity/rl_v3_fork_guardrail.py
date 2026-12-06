@@ -1311,6 +1311,8 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
     use_grad_ckpt = device_mod.should_use_grad_checkpointing(device, grad_ckpt_mode, microbatch)
     env_info["numeric_settings"]["autocast"] = amp_bf16
     env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
+    env_info["numeric_settings"]["eval_amp_bf16"] = False
+    env_info["numeric_settings"]["eval_dtype"] = "float32"
     env_info["numeric_settings"]["gradient_checkpointing"] = use_grad_ckpt
     resolved_cfg = {
         "schema_version": 1,
@@ -1326,6 +1328,8 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": amp_bf16,
         "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
+        "eval_amp_bf16": False,
+        "eval_dtype": "float32",
         "gradient_checkpointing": use_grad_ckpt,
         "grad_checkpointing_mode": grad_ckpt_mode,
         "deterministic_algorithms": True,
@@ -1382,7 +1386,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="v3-val-base",
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             ep0 = {
                 "iter": 0,
@@ -1566,7 +1570,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name=f"v3-val-iter{iter_idx}",
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -1636,12 +1640,13 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 device=device,
                 teacher_dir=teacher_dir,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
                 watch=progress,
             )
 
         # Write REPORT.md
-        det_label = "MPS FP32 (warn_only)" if device == "mps" else f"{device.upper()} FP32 确定性"
+        train_prec = "AMP-BF16 训练 + FP32 验证/评测" if amp_bf16 else "FP32"
+        det_label = f"MPS {train_prec} (warn_only)" if device == "mps" else f"{device.upper()} {train_prec} 确定性"
         lines = [
             f"# V3 纯盲棋在线 RL 报告（方向 1 高占比后期分叉保链 + 方向 2 非对称老师防臭棋护栏）",
             "",

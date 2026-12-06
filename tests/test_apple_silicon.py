@@ -480,7 +480,24 @@ class AppleSiliconTests(unittest.TestCase):
         ctx = device_mod.autocast_context("mps", amp_bf16=True)
         self.assertEqual(ctx.fast_dtype, torch.bfloat16)
 
-        self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+        self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "on", 8))
+        self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "off", 16))
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+            self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            for mem_bytes in (16 * 1024**3, int(15.5 * 1024**3)):
+                with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=mem_bytes)):
+                    self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+                    self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 16))
+                    self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 8)
+                    self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=True), 16)
+            for mem_bytes in (8 * 1024**3, 12 * 1024**3):
+                with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=mem_bytes)):
+                    self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+            with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=24 * 1024**3)):
+                self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+                self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
         self.assertTrue(device_mod.should_use_grad_checkpointing("mps", "on", 4))
         self.assertFalse(device_mod.should_use_grad_checkpointing("mps", "off", 16))
         with patch.object(torch.mps, "recommended_max_memory", return_value=24 * 1024**3, create=True):
@@ -491,7 +508,6 @@ class AppleSiliconTests(unittest.TestCase):
 
         self.assertEqual(device_mod.max_safe_microbatch("mps", gradient_checkpointing=False), 8)
         self.assertEqual(device_mod.max_safe_microbatch("mps", gradient_checkpointing=True), 16)
-        self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
 
         # Single-pass helper uses _rows_hidden directly instead of 2-pass probs()
         class FakeSinglePassModel:
@@ -587,6 +603,30 @@ class AppleSiliconTests(unittest.TestCase):
                     res = decide_fn([("v3-fork-guardrail-iter4", Game.seeded(202618))])
                 self.assertIn("v3-fork-guardrail-iter4", lib.mlx_lora_models)
                 self.assertAlmostEqual(sum(res["v3-fork-guardrail-iter4"]["probabilities"].values()), 1.0, places=5)
+
+    def test_rl_trainers_force_fp32_for_greedy_val_and_blind_eval(self):
+        import ast
+
+        targets = [
+            ("head_capacity/rl_v3_fork_guardrail.py", "run_v3", {"_evaluate_greedy_seeds": 2, "_run_v3_rep150": 1}),
+            ("head_capacity/rl_grpo_v2.py", "run_p1_rl_v2", {"_evaluate_greedy_seeds": 3, "_run_150_replication": 1}),
+            ("head_capacity/online_rl_grpo.py", "run_online_rl", {"_evaluate_greedy_cohort": 4}),
+        ]
+        src_root = Path(__file__).resolve().parents[1] / "src" / "kev2048_release"
+        for rel_path, fn_name, expected_counts in targets:
+            tree = ast.parse((src_root / rel_path).read_text(encoding="utf-8"))
+            fn_node = next(
+                node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == fn_name
+            )
+            seen = {name: 0 for name in expected_counts}
+            for node in ast.walk(fn_node):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in expected_counts:
+                    seen[node.func.id] += 1
+                    amp_kw = next((kw for kw in node.keywords if kw.arg == "amp_bf16"), None)
+                    self.assertIsNotNone(amp_kw, f"{rel_path}:{fn_name} call to {node.func.id} missing amp_bf16 keyword")
+                    self.assertIsInstance(amp_kw.value, ast.Constant, f"{rel_path}:{fn_name} {node.func.id} amp_bf16 must be literal False")
+                    self.assertIs(amp_kw.value.value, False, f"{rel_path}:{fn_name} {node.func.id} must force amp_bf16=False")
+            self.assertEqual(seen, expected_counts, f"Unexpected eval call counts in {rel_path}:{fn_name}")
 
 
 if __name__ == "__main__":

@@ -1406,6 +1406,8 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     use_grad_ckpt = device_mod.should_use_grad_checkpointing(device, grad_ckpt_mode, microbatch)
     env_info["numeric_settings"]["autocast"] = amp_bf16
     env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
+    env_info["numeric_settings"]["eval_amp_bf16"] = False
+    env_info["numeric_settings"]["eval_dtype"] = "float32"
     env_info["numeric_settings"]["gradient_checkpointing"] = use_grad_ckpt
     resolved_cfg = {
         "schema_version": 1,
@@ -1425,6 +1427,8 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": amp_bf16,
         "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
+        "eval_amp_bf16": False,
+        "eval_dtype": "float32",
         "gradient_checkpointing": use_grad_ckpt,
         "grad_checkpointing_mode": grad_ckpt_mode,
         "deterministic_algorithms": True,
@@ -1467,7 +1471,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 n_pause=n_pause,
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             ep0 = {
                 "iter": 0,
@@ -1588,7 +1592,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 n_pause=n_pause,
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
 
             ep_scores = [e["score"] for e in episodes]
@@ -1668,7 +1672,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             rl_eps, rl_stats = _evaluate_greedy_cohort(
                 arm_label=best_iter["checkpoint_id"],
@@ -1680,7 +1684,7 @@ def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 prompt_mode=prompt_mode,
                 n_pause=n_pause,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             paired = compute_paired_final_stats(rl_eps, r2_eps, f"{best_iter['checkpoint_id']}_vs_{ref_arm_label}")
             teacher = Teacher(str(teacher_dir))

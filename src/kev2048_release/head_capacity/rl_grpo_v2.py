@@ -1729,6 +1729,8 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
     use_grad_ckpt = device_mod.should_use_grad_checkpointing(device, grad_ckpt_mode, microbatch)
     env_info["numeric_settings"]["autocast"] = amp_bf16
     env_info["numeric_settings"]["autocast_dtype"] = "bfloat16" if amp_bf16 else "float32"
+    env_info["numeric_settings"]["eval_amp_bf16"] = False
+    env_info["numeric_settings"]["eval_dtype"] = "float32"
     env_info["numeric_settings"]["gradient_checkpointing"] = use_grad_ckpt
     resolved_cfg = {
         "schema_version": 1,
@@ -1744,6 +1746,8 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
         "tf32": False,
         "autocast": amp_bf16,
         "autocast_dtype": "bfloat16" if amp_bf16 else "float32",
+        "eval_amp_bf16": False,
+        "eval_dtype": "float32",
         "gradient_checkpointing": use_grad_ckpt,
         "grad_checkpointing_mode": grad_ckpt_mode,
         "deterministic_algorithms": True,
@@ -1791,7 +1795,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="rl-val-base",
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             ep0 = {
                 "iter": 0,
@@ -1928,7 +1932,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name=f"rl-val-iter{iter_idx}",
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
 
             ep_scores = [e["score"] for e in collected["episodes"]]
@@ -2004,7 +2008,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 stage_name="rl-val-swa",
                 cap=val_cap,
                 device=device,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
             )
             swa_rec = {
                 "iter": "swa",
@@ -2050,7 +2054,7 @@ def run_p1_rl_v2(args: argparse.Namespace) -> dict[str, Any]:
                 run_id=run_id,
                 device=device,
                 teacher_dir=teacher_dir,
-                amp_bf16=amp_bf16,
+                amp_bf16=False,
                 watch=progress,
             )
 

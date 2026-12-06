@@ -250,6 +250,17 @@ def autocast_context(device: str, *, amp_bf16: bool = False):
     return torch.autocast(device_type=device, dtype=torch.bfloat16)
 
 
+def _cuda_total_memory_bytes() -> int:
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    try:
+        return int(torch.cuda.get_device_properties(0).total_memory)
+    except Exception:
+        return 0
+
+
 def should_use_grad_checkpointing(device: str, mode: str = "auto", microbatch: int = 8) -> bool:
     """Resolve whether gradient checkpointing should be enabled for the target device and microbatch."""
     if mode not in ("auto", "on", "off"):
@@ -259,6 +270,8 @@ def should_use_grad_checkpointing(device: str, mode: str = "auto", microbatch: i
     if mode == "off":
         return False
     device = normalize_device(device)
+    if device == "cuda":
+        return not (_cuda_total_memory_bytes() >= 15 * (1024**3) and int(microbatch) <= 8)
     if device != "mps":
         return True
     import torch
@@ -273,9 +286,15 @@ def should_use_grad_checkpointing(device: str, mode: str = "auto", microbatch: i
 
 
 def max_safe_microbatch(device: str, *, gradient_checkpointing: bool) -> int:
-    """Return the upper microbatch cap avoiding unified memory swap on MPS without checkpointing."""
-    if normalize_device(device) == "mps" and not gradient_checkpointing:
-        return 8
+    """Return the upper microbatch cap avoiding OOM/swap without gradient checkpointing."""
+    device = normalize_device(device)
+    if not gradient_checkpointing:
+        if device == "mps":
+            return 8
+        if device == "cuda":
+            total_mem = _cuda_total_memory_bytes()
+            if 0 < total_mem < 22 * (1024**3):
+                return 8
     return 16
 
 

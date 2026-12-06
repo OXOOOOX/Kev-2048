@@ -58,3 +58,6 @@ runs/<run>/
   - Arm B（AMP-BF16 实验）：`runs/v3-precision-ablation-bf16-20261206`（`audit.json` `passed=true`，`final_test_seeds_used=0`，90 条轨迹，`/channels` `status="completed"`，320/320 `recorded` 批次）。
   - 统一官方 FP32 150 粒盲测：`runs/v3-precision-ablation-eval150-fp32-20261206`（`audit.json` `passed=true`，`final_test_seeds_used=0`，450 条轨迹，`/channels` `status="completed"`）。
 - **实验结论报告**：已写入 `experiments/apple-silicon-precision-ablation-2026-12-06.md`。
+- **跨平台对照追加与工程护栏落地（Windows 100W RTX 3080 Laptop 16 GiB）**：
+  - 同参复核运行：`runs/v3-cuda-bf16-bench-20261206`、`runs/v3-cuda-bf16-short-20261206`（`audit.json` 通过）、`runs/v3-cuda-prec-bf16-20261206`（2 轮 `4829.39s`、`11.09 GiB`）与统一 FP32 150 粒盲测 `runs/v3-cuda-prec-eval150-fp32-20261206`（`4438.48` vs `V3_iter-004` `4821.52`，均 `final_test_seeds_used=0`）。
+  - 代码修复：`device.py` 为 15 GiB+ CUDA（`mb<=8`）自动关闭梯度检查点并约束 `<22 GiB` CUDA 无检查点上限为 `mb=8`；`rl_v3_fork_guardrail.py`、`rl_grpo_v2.py`、`online_rl_grpo.py` 强制贪心验证与内置盲测走 FP32（`amp_bf16=False`），已补齐单测并追加汇总至实验报告第 6 节。
