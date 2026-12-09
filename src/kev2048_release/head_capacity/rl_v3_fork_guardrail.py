@@ -72,6 +72,7 @@ from .rl_grpo_v2 import (
     _predict_logits_and_hdecide,
     _predict_value_head,
     attach_ref_logits,
+    build_swa_checkpoint,
     compute_cross_fitted_gae_advantages,
     select_stratified_high_tile_transitions,
 )
@@ -214,10 +215,13 @@ def select_late_focused_fork_candidates(
     n_forks: int,
     *,
     seed: int,
+    near1024_share: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Select unique, multi-move critical states heavily skewed toward 256/512/1024 (60% >=256, 30% 128, 10% tight-64)."""
+    """Select unique, multi-move critical states skewed toward late boards (and near-1024 512+256 states when near1024_share > 0)."""
     rng = random.Random(seed)
     seen_boards: set[tuple[int, ...]] = set()
+    b_near1024_tight: list[dict[str, Any]] = []
+    b_near1024_other: list[dict[str, Any]] = []
     b_hi_tight: list[dict[str, Any]] = []
     b_hi_other: list[dict[str, Any]] = []
     b_128: list[dict[str, Any]] = []
@@ -230,6 +234,7 @@ def select_late_focused_fork_candidates(
     rng.shuffle(cur_list)
     rng.shuffle(res_list)
 
+    n1024_frac = min(0.60, max(0.0, float(near1024_share)))
     for tr in cur_list + res_list:
         if len(tr["valid_moves"]) < 2:
             continue
@@ -237,9 +242,16 @@ def select_late_focused_fork_candidates(
         if flat in seen_boards:
             continue
         seen_boards.add(flat)
-        mx = max(flat)
+        top2 = sorted(flat, reverse=True)
+        mx = top2[0]
+        second_max = top2[1]
         empty = sum(1 for v in flat if v == 0)
-        if mx >= 256:
+        if n1024_frac > 0.0 and mx >= 512 and (second_max >= 256 or empty <= 5):
+            if empty <= 5:
+                b_near1024_tight.append(tr)
+            else:
+                b_near1024_other.append(tr)
+        elif mx >= 256:
             if empty <= 5:
                 b_hi_tight.append(tr)
             else:
@@ -251,7 +263,19 @@ def select_late_focused_fork_candidates(
         else:
             b_any.append(tr)
 
+    b_near1024 = b_near1024_tight + b_near1024_other
     b_hi = b_hi_tight + b_hi_other
+    if n1024_frac > 0.0:
+        q_n1024 = min(len(b_near1024), int(round(n_forks * n1024_frac)))
+        q_hi = min(len(b_hi), max(0, int(round(n_forks * 0.65)) - q_n1024))
+        q_128 = min(len(b_128), int(round(n_forks * 0.25)))
+        q_64 = min(len(b_64_tight), max(0, n_forks - q_n1024 - q_hi - q_128))
+        chosen = b_near1024[:q_n1024] + b_hi[:q_hi] + b_128[:q_128] + b_64_tight[:q_64]
+        if len(chosen) < n_forks:
+            rest = b_near1024[q_n1024:] + b_hi[q_hi:] + b_128[q_128:] + b_64_tight[q_64:] + b_any
+            chosen.extend(rest[: n_forks - len(chosen)])
+        return chosen[:n_forks]
+
     q_hi = min(len(b_hi), int(round(n_forks * 0.60)))
     q_128 = min(len(b_128), int(round(n_forks * 0.30)))
     q_64 = min(len(b_64_tight), max(0, n_forks - q_hi - q_128))
@@ -375,6 +399,7 @@ def _attach_asymmetric_teacher_guardrail(
     late_depth: int = 4,
     guardrail_weight_full: float = 0.80,
     guardrail_weight_fork: float = 0.90,
+    early_guardrail_weight: float = -1.0,
 ) -> dict[str, float]:
     """Evaluate local C++ teacher on selected training records and apply asymmetric blunder-only guardrail."""
     t3 = Teacher(teacher_dir, depth=3)
@@ -383,6 +408,8 @@ def _attach_asymmetric_teacher_guardrail(
     cache_vals: dict[tuple[tuple[int, ...], int], dict[str, float]] = {}
     full_blunder_hits = 0
     full_total = 0
+    early_blunder_hits = 0
+    early_total = 0
     fork_blunder_actions = 0
     fork_total_actions = 0
 
@@ -394,7 +421,8 @@ def _attach_asymmetric_teacher_guardrail(
             rec["teacher_costs"] = [0.0 for _ in valid]
             continue
 
-        use_d = late_depth if (rec.get("is_fork") and int(rec.get("max_tile", max(c_flat))) >= 256) else 3
+        mx_tile = int(rec.get("max_tile", max(c_flat)))
+        use_d = late_depth if (rec.get("is_fork") and mx_tile >= 256) else 3
         ckey = (c_flat, use_d)
         if ckey not in cache_vals:
             teacher = t_late if use_d == late_depth else t3
@@ -420,14 +448,25 @@ def _attach_asymmetric_teacher_guardrail(
         else:
             a_idx = int(rec["action_idx"])
             b_taken = float(blunders[a_idx])
-            rec["advantage"] = max(-3.0, min(3.0, float(rec["advantage_gae"]) - float(guardrail_weight_full) * b_taken))
+            is_early = mx_tile <= 128
+            w_full = (
+                float(early_guardrail_weight)
+                if (float(early_guardrail_weight) >= 0.0 and is_early)
+                else float(guardrail_weight_full)
+            )
+            rec["advantage"] = max(-3.0, min(3.0, float(rec["advantage_gae"]) - w_full * b_taken))
             full_total += 1
             if b_taken > 0.0:
                 full_blunder_hits += 1
+            if is_early:
+                early_total += 1
+                if b_taken > 0.0:
+                    early_blunder_hits += 1
 
     return {
         "unique_boards_scored": float(len(cache_vals)),
         "full_blunder_rate": float(full_blunder_hits / max(1, full_total)),
+        "early_blunder_rate": float(early_blunder_hits / max(1, early_total)),
         "fork_blunder_action_rate": float(fork_blunder_actions / max(1, fork_total_actions)),
     }
 
@@ -452,6 +491,7 @@ def collect_v3_rollouts_and_forks(
     infer_batch_size: int = 32,
     device: str = "cuda",
     amp_bf16: bool = False,
+    near1024_fork_share: float = 0.0,
     watch: TrainingProgress | None = None,
 ) -> dict[str, Any]:
     """Collect full rollouts with V3 snake-chain reward, fit cross-fitted ValueCritic + GAE,
@@ -601,6 +641,7 @@ def collect_v3_rollouts_and_forks(
             reservoir,
             fork_states_target,
             seed=TRAIN_SEED + iter_idx * 313,
+            near1024_share=near1024_fork_share,
         )
         # Re-evaluate current policy logits on reservoir fork candidates so old_logits are 100% on-policy!
         if fork_candidates:
@@ -1300,10 +1341,18 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
 
     epochs_file = run_root / "epochs.jsonl"
     existing_epochs: dict[int, dict[str, Any]] = {}
+    existing_swa: dict[str, Any] | None = None
     if epochs_file.is_file():
         for rec in _strict_parse_jsonl(epochs_file):
             if isinstance(rec.get("iter"), int):
                 existing_epochs[int(rec["iter"])] = rec
+            elif rec.get("iter") == "swa":
+                existing_swa = rec
+
+    near1024_fork_share = float(getattr(args, "near1024_fork_share", 0.0))
+    early_bucket_share = float(getattr(args, "early_bucket_share", -1.0))
+    early_guardrail_weight = float(getattr(args, "early_guardrail_weight", -1.0))
+    eval_swa = bool(getattr(args, "eval_swa", False))
 
     env_info = _collect_environment(device=device)
     amp_bf16 = bool(getattr(args, "amp_bf16", False))
@@ -1349,6 +1398,10 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
         "fork_temp": float(args.fork_temp),
         "fork_repeat": fork_repeat,
         "fork_loss_weight": float(args.fork_loss_weight),
+        "near1024_fork_share": near1024_fork_share,
+        "early_bucket_share": early_bucket_share,
+        "early_guardrail_weight": early_guardrail_weight,
+        "eval_swa": eval_swa,
         "full_transitions_per_iter": full_budget,
         "blunder_cost_threshold": float(args.blunder_cost_threshold),
         "guardrail_weight_full": float(args.guardrail_weight_full),
@@ -1447,6 +1500,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 infer_batch_size=32,
                 device=device,
                 amp_bf16=amp_bf16,
+                near1024_fork_share=near1024_fork_share,
                 watch=progress,
             )
             init_critic_state = collected["critic_state"]
@@ -1474,7 +1528,10 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                             }
                         )
             if len(reservoir) > 1500:
-                reservoir = reservoir[-1500:]
+                hi512 = [r for r in reservoir if int(r.get("max_tile", 0)) >= 512][-750:]
+                other_res = [r for r in reservoir if int(r.get("max_tile", 0)) < 512]
+                keep_other = max(0, 1500 - len(hi512))
+                reservoir = (other_res[-keep_other:] if keep_other > 0 else []) + hi512
             with reservoir_path.open("w", encoding="utf-8") as f_res:
                 for item in reservoir:
                     f_res.write(json.dumps(item, separators=(",", ":")) + "\n")
@@ -1483,6 +1540,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 collected["transitions"],
                 full_budget,
                 seed=TRAIN_SEED + iter_idx * 997,
+                early_share=early_bucket_share,
             )
 
             # Score selected full + unique fork records once with asymmetric teacher blunder guardrail
@@ -1494,6 +1552,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 late_depth=int(args.late_depth),
                 guardrail_weight_full=float(args.guardrail_weight_full),
                 guardrail_weight_fork=float(args.guardrail_weight_fork),
+                early_guardrail_weight=early_guardrail_weight,
             )
             progress.emit_teacher_labeling(
                 step=len(unique_to_guard),
@@ -1522,6 +1581,7 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 infer_batch_size=32,
                 device=device,
                 amp_bf16=amp_bf16,
+                near1024_fork_share=near1024_fork_share,
                 watch=progress,
             )
 
@@ -1611,13 +1671,62 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 stage=f"v3-val-iter{iter_idx}",
             )
 
-        (run_root / "checkpoints").mkdir(parents=True, exist_ok=True)
-        write(run_root / "checkpoints/manifest.json", {"schema_version": 1, "checkpoints": ckpt_manifest})
-
         ordered_epochs = [existing_epochs[i] for i in sorted(existing_epochs)]
         rl_only = [e for e in ordered_epochs if e["iter"] >= 1]
         eligible = [e for e in rl_only if _val_corner_rate(e["val_stats"]) >= 0.90] or rl_only
-        best_rec = max(eligible, key=lambda e: (e["val_stats"]["mean_score"], e["val_stats"]["median_score"]))
+
+        swa_rec: dict[str, Any] | None = existing_swa
+        if swa_rec is not None:
+            ckpt_manifest["iter-swa"] = {
+                "dir": swa_rec["checkpoint_dir"],
+                "hashes": swa_rec["ppo_stats"]["checkpoint_hashes"],
+                "sources": swa_rec.get("swa_sources", []),
+            }
+            ordered_epochs.append(swa_rec)
+        elif eval_swa and len(eligible) >= 2 and not args.short_trial:
+            top2 = sorted(
+                eligible,
+                key=lambda e: (e["val_stats"]["mean_score"], e["val_stats"]["median_score"]),
+                reverse=True,
+            )[:2]
+            swa_dir = run_root / "checkpoints" / "iter-swa"
+            swa_info = build_swa_checkpoint(
+                [Path(t["checkpoint_dir"]) for t in top2],
+                swa_dir,
+                template_dir=resolved_init,
+            )
+            _, swa_val = _evaluate_greedy_seeds(
+                arm_label="iter-swa",
+                ckpt_dir=swa_dir,
+                seeds=val_seeds,
+                games_dir=val_dir,
+                run_id=run_id,
+                stage_name="v3-val-swa",
+                cap=val_cap,
+                device=device,
+                amp_bf16=False,
+            )
+            swa_rec = {
+                "iter": "swa",
+                "checkpoint_id": "iter-swa",
+                "checkpoint_dir": str(swa_dir),
+                "swa_sources": [t["checkpoint_id"] for t in top2],
+                "rollout_stats": None,
+                "ppo_stats": {"checkpoint_hashes": swa_info["files"]},
+                "val_stats": swa_val,
+                "final_test_seeds_used": 0,
+            }
+            _append_jsonl(epochs_file, swa_rec)
+            ckpt_manifest["iter-swa"] = {"dir": str(swa_dir), "hashes": swa_info["files"], "sources": swa_rec["swa_sources"]}
+            ordered_epochs.append(swa_rec)
+
+        (run_root / "checkpoints").mkdir(parents=True, exist_ok=True)
+        write(run_root / "checkpoints/manifest.json", {"schema_version": 1, "checkpoints": ckpt_manifest})
+
+        all_candidates = list(eligible) + (
+            [swa_rec] if (swa_rec is not None and _val_corner_rate(swa_rec["val_stats"]) >= 0.90) else []
+        )
+        best_rec = max(all_candidates, key=lambda e: (e["val_stats"]["mean_score"], e["val_stats"]["median_score"]))
         _append_jsonl(
             run_root / "decisions.jsonl",
             {
@@ -1825,6 +1934,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--beta-kl", type=float, default=0.05)
     p.add_argument("--beta-ent", type=float, default=0.004)
     p.add_argument("--kl-stop", type=float, default=0.08)
+    p.add_argument("--near1024-fork-share", type=float, default=0.0, help="Target fork share for >=512+256/tight-512 near-1024 boards")
+    p.add_argument("--early-bucket-share", type=float, default=-1.0, help="Optional target share (<0 keeps default 45/35/20) for <=128 early bucket")
+    p.add_argument("--early-guardrail-weight", type=float, default=-1.0, help="Optional blunder guardrail weight on <=128 early boards (<0 uses --guardrail-weight-full)")
+    p.add_argument("--eval-swa", action="store_true", help="Evaluate Top-2 SWA checkpoint in FP32 and allow selecting it")
     p.add_argument("--short-trial", action="store_true")
     p.add_argument("--simulate-error", action="store_true")
     p.add_argument("--skip-rep150", action="store_true")

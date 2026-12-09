@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import unittest
 
+from unittest.mock import patch
+
 import torch
 
+from kev2048_release.head_capacity.rl_grpo_v2 import select_stratified_high_tile_transitions
 from kev2048_release.head_capacity.rl_v3_fork_guardrail import (
     DEFAULT_TRAIN_SEED_OFFSET,
+    _attach_asymmetric_teacher_guardrail,
     build_arg_parser,
     compute_asymmetric_blunder_vector,
     compute_fork_v3_loss,
@@ -99,6 +103,89 @@ class TestRLV3ForkGuardrail(unittest.TestCase):
         self.assertEqual(args.train_seed_offset, DEFAULT_TRAIN_SEED_OFFSET)
         self.assertEqual(args.fork_states, 128)
         self.assertEqual(args.fork_repeat, 8)
+        self.assertEqual(args.near1024_fork_share, 0.0)
+        self.assertEqual(args.early_bucket_share, -1.0)
+        self.assertEqual(args.early_guardrail_weight, -1.0)
+        self.assertFalse(args.eval_swa)
+
+        v4_args = build_arg_parser().parse_args([
+            "--out", "runs/v4-tmp",
+            "--near1024-fork-share", "0.35",
+            "--early-bucket-share", "0.30",
+            "--early-guardrail-weight", "1.20",
+            "--eval-swa",
+        ])
+        self.assertAlmostEqual(v4_args.near1024_fork_share, 0.35)
+        self.assertAlmostEqual(v4_args.early_bucket_share, 0.30)
+        self.assertAlmostEqual(v4_args.early_guardrail_weight, 1.20)
+        self.assertTrue(v4_args.eval_swa)
+
+    def test_v4_near1024_fork_selection_and_early_bucket_and_guardrail(self) -> None:
+        trs = []
+        for i in range(60):
+            if i < 10:
+                b = [[0, 2, 4, 2 * (i + 1)], [2, 16, 32, 64], [128, 64, 32, 16], [512, 256, 128, 4]]
+                mx, emp, stage = 512, 1, "hi_ge256"
+            elif i < 25:
+                b = [[0, 0, 0, 0], [0, 0, 2, i % 8], [4, 8, 16, 32], [256, 64, 32, 16]]
+                mx, emp, stage = 256, 7, "hi_ge256"
+            elif i < 40:
+                b = [[0, 0, 0, 0], [0, 0, 2, i % 8], [4, 8, 16, 32], [128, 64, 32, 16]]
+                mx, emp, stage = 128, 7, "mid_128_tight64"
+            else:
+                b = [[0, 0, 0, 0], [0, 0, 0, i % 4], [2, 4, 8, 16], [64, 32, 16, 8]]
+                mx, emp, stage = 64, 8, "early_other"
+            trs.append({
+                "board": b,
+                "valid_moves": ["down", "left", "right"],
+                "max_tile": mx,
+                "empty_cells": emp,
+                "stage": stage,
+            })
+
+        chosen_v4 = select_late_focused_fork_candidates(trs, [], n_forks=20, seed=11, near1024_share=0.35)
+        n1024_cnt = sum(1 for c in chosen_v4 if sorted((v for r in c["board"] for v in r), reverse=True)[0] >= 512 and sorted((v for r in c["board"] for v in r), reverse=True)[1] >= 256)
+        self.assertGreaterEqual(n1024_cnt, 7)
+
+        _, default_counts = select_stratified_high_tile_transitions(trs, 40, seed=13)
+        _, early_counts = select_stratified_high_tile_transitions(trs, 40, seed=13, early_share=0.30)
+        self.assertEqual(default_counts["total"], 40)
+        self.assertEqual(early_counts["total"], 40)
+        self.assertGreater(40 - early_counts["hi_ge256"] - early_counts["mid_128_tight64"], 40 - default_counts["hi_ge256"] - default_counts["mid_128_tight64"])
+
+        class FakeTeacher:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def values(self, flat_board):
+                return {"down": 100.0, "left": 80.0, "right": 0.0}
+
+        rec_early = {
+            "board": [[0, 0, 0, 0], [0, 0, 0, 2], [2, 4, 8, 16], [64, 32, 16, 8]],
+            "valid_moves": ["down", "left", "right"],
+            "max_tile": 64,
+            "is_fork": False,
+            "action_idx": 2,
+            "advantage_gae": 0.5,
+        }
+        rec_late = {
+            "board": [[0, 0, 0, 0], [0, 0, 2, 4], [4, 8, 16, 32], [512, 256, 64, 16]],
+            "valid_moves": ["down", "left", "right"],
+            "max_tile": 512,
+            "is_fork": False,
+            "action_idx": 2,
+            "advantage_gae": 0.5,
+        }
+        with patch("kev2048_release.head_capacity.rl_v3_fork_guardrail.Teacher", FakeTeacher):
+            gstats = _attach_asymmetric_teacher_guardrail(
+                [rec_early, rec_late],
+                cost_threshold=0.30,
+                guardrail_weight_full=0.80,
+                early_guardrail_weight=1.20,
+            )
+        self.assertAlmostEqual(rec_early["advantage"], 0.5 - 1.20, places=6)
+        self.assertAlmostEqual(rec_late["advantage"], 0.5 - 0.80, places=6)
+        self.assertEqual(gstats["early_blunder_rate"], 1.0)
 
 
 if __name__ == "__main__":

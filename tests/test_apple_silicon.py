@@ -608,7 +608,7 @@ class AppleSiliconTests(unittest.TestCase):
         import ast
 
         targets = [
-            ("head_capacity/rl_v3_fork_guardrail.py", "run_v3", {"_evaluate_greedy_seeds": 2, "_run_v3_rep150": 1}),
+            ("head_capacity/rl_v3_fork_guardrail.py", "run_v3", {"_evaluate_greedy_seeds": 3, "_run_v3_rep150": 1}),
             ("head_capacity/rl_grpo_v2.py", "run_p1_rl_v2", {"_evaluate_greedy_seeds": 3, "_run_150_replication": 1}),
             ("head_capacity/online_rl_grpo.py", "run_online_rl", {"_evaluate_greedy_cohort": 4}),
         ]

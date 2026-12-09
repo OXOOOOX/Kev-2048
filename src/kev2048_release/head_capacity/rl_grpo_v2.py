@@ -340,6 +340,7 @@ def select_stratified_high_tile_transitions(
     max_transitions: int,
     *,
     seed: int,
+    early_share: float = -1.0,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Retain rare high-tile (>=256) transitions first, then middle (128/tight-64), then early."""
     if len(transitions) <= max_transitions:
@@ -366,8 +367,14 @@ def select_stratified_high_tile_transitions(
     rng.shuffle(mid_bucket)
     rng.shuffle(low_bucket)
 
-    q_hi = min(len(hi_bucket), int(round(max_transitions * 0.45)))
-    q_mid = min(len(mid_bucket), int(round(max_transitions * 0.35)))
+    if float(early_share) >= 0.0:
+        low_share = min(0.50, max(0.0, float(early_share)))
+        rem_share = 1.0 - low_share
+        q_hi = min(len(hi_bucket), int(round(max_transitions * rem_share * (0.45 / 0.80))))
+        q_mid = min(len(mid_bucket), int(round(max_transitions * rem_share * (0.35 / 0.80))))
+    else:
+        q_hi = min(len(hi_bucket), int(round(max_transitions * 0.45)))
+        q_mid = min(len(mid_bucket), int(round(max_transitions * 0.35)))
     selected = hi_bucket[:q_hi] + mid_bucket[:q_mid]
 
     rem = max_transitions - len(selected)
