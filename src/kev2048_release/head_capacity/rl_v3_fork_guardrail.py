@@ -1581,7 +1581,6 @@ def run_v3(args: argparse.Namespace) -> dict[str, Any]:
                 infer_batch_size=32,
                 device=device,
                 amp_bf16=amp_bf16,
-                near1024_fork_share=near1024_fork_share,
                 watch=progress,
             )
 
