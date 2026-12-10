@@ -102,9 +102,10 @@ class ColabSetupTests(unittest.TestCase):
         for bad in ("/Users/", "C:\\\\Users\\\\", "C:/Users/"):
             self.assertNotIn(bad, raw)
 
-        # Verified V31_iter-003 hashes
+        # Verified V31_iter-003 hashes and pinned kev revision
         self.assertIn("eea18c1d45532e5c7f1d93d6259988fb6865561423b80aadf4e1ff9d2a7c97a9", raw)
         self.assertIn("a6aa552f8821291012e511a47458f5aa71516265936fe836f1c0945ba9535c2e", raw)
+        self.assertIn("65b1e763943ace53fd3a4aae00d8d08dbd849772", raw)
 
         parser = rl_v3_fork_guardrail.build_arg_parser()
         valid_flags = {opt for action in parser._actions for opt in action.option_strings if opt.startswith("--")}
