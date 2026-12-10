@@ -13,6 +13,13 @@
 
 Windows 笔记本可以按 [PowerShell 测速步骤](TRAINING.md#benchmark-the-windows-laptop-powershell)对照同一训练配置的 CPU 和 CUDA 用时；启动、编码、训练和重载分开记录。Apple Silicon（macOS M 系列芯片）可以按 [Apple Silicon 使用与测速步骤](TRAINING.md#apple-silicon-macos-m-series)使用 `--device mps`、可选 `--backend mlx` 快速推理，并运行 `./start-workbench.sh` 启动工作台。
 
+## Google Colab 云端训练
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OXOOOOX/Kev-2048/blob/main/colab/kev2048_colab_train.ipynb)
+
+- 运行 [Colab 训练 Notebook](colab/kev2048_colab_train.ipynb) 可在 Linux CUDA GPU（T4 16GB / L4 24GB / A100 40–80GB）上以严格 **FP32** 从最新冠军 `V31_iter-003` 继续在线 RL 训练与 150 粒盲测，并自动按显存适配 `microbatch` 与梯度检查点。
+- 先在本机仓库根目录执行 `python tools/make_colab_bundle.py`，生成不包含在 Git 内的 `.local/kev2048-colab-bundle-v31-20261210.tar.gz` 与 `.sha256`（内含 `plan.json`、冠军检查点与 150 粒对照轨迹），上传至 Google Drive `MyDrive/Kev-2048/bundles/` 即可一键挂载解包；Google Drive 同步保存 `runs/` 断线续跑备份，最终 500 粒 `final_test` 种子保持永久封存（`final_test_seeds_used = 0`）。
+
 ## 实验档案
 
 `experiments/` 只收已经完成的记录。失败结果也保留。区分固定盘面上与搜索老师的一致率，以及从新开局实际打到多大的方块。它们衡量的是不同的事。搜索用于生成或标注训练数据；纯 Kev 评测时，不用搜索代打。

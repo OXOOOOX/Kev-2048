@@ -232,6 +232,38 @@ class AppleSiliconTests(unittest.TestCase):
             self.assertIn("-ffp-contract=off", cmd)
             self.assertIn("-std=c++17", cmd)
 
+            # Linux .so teacher build & library_info support
+            linux_dir = root / "linux"
+            linux_dir.mkdir()
+            (linux_dir / "libteacher.so").write_bytes(b"linux-so")
+            write(
+                linux_dir / "manifest.json",
+                {"library": "libteacher.so", "library_sha256": digest(linux_dir / "libteacher.so")},
+            )
+            lib_path, _ = library_info(linux_dir)
+            self.assertEqual(lib_path, (linux_dir / "libteacher.so").resolve())
+
+            out_linux = root / "build-linux"
+
+            def fake_run_linux(cmd, cwd=None, **kwargs):
+                (Path(cwd) / "libteacher.so").write_bytes(b"compiled-so")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"ok\n", stderr=b"")
+
+            with patch.object(build_teacher.sys, "platform", "linux"), \
+                 patch.object(build_teacher.shutil, "which", return_value="/usr/bin/g++"), \
+                 patch.object(build_teacher.subprocess, "check_output", side_effect=fake_check_output), \
+                 patch.object(build_teacher.subprocess, "run", side_effect=fake_run_linux) as linux_run_mock:
+                linux_manifest = build_teacher.build(source, out_linux)
+
+            self.assertEqual(linux_manifest["platform"], "linux")
+            self.assertEqual(linux_manifest["library"], "libteacher.so")
+            self.assertEqual(linux_manifest["compiler"], "g++")
+            self.assertNotIn("dll_sha256", linux_manifest)
+            linux_cmd = linux_run_mock.call_args.args[0]
+            self.assertIn("-shared", linux_cmd)
+            self.assertIn("-ffp-contract=off", linux_cmd)
+            self.assertIn("-std=c++17", linux_cmd)
+
     def test_bench_training_mps_and_workbench_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -495,9 +527,12 @@ class AppleSiliconTests(unittest.TestCase):
             for mem_bytes in (8 * 1024**3, 12 * 1024**3):
                 with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=mem_bytes)):
                     self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
-            with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=24 * 1024**3)):
-                self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
-                self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
+            for vram_gib in (24, 40):
+                with patch.object(torch.cuda, "get_device_properties", return_value=types.SimpleNamespace(total_memory=vram_gib * 1024**3)):
+                    self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "auto", 8))
+                    self.assertFalse(device_mod.should_use_grad_checkpointing("cuda", "auto", 16))
+                    self.assertTrue(device_mod.should_use_grad_checkpointing("cuda", "auto", 32))
+                    self.assertEqual(device_mod.max_safe_microbatch("cuda", gradient_checkpointing=False), 16)
         self.assertTrue(device_mod.should_use_grad_checkpointing("mps", "on", 4))
         self.assertFalse(device_mod.should_use_grad_checkpointing("mps", "off", 16))
         with patch.object(torch.mps, "recommended_max_memory", return_value=24 * 1024**3, create=True):

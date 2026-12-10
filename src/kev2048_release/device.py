@@ -271,7 +271,10 @@ def should_use_grad_checkpointing(device: str, mode: str = "auto", microbatch: i
         return False
     device = normalize_device(device)
     if device == "cuda":
-        return not (_cuda_total_memory_bytes() >= 15 * (1024**3) and int(microbatch) <= 8)
+        total_mem = _cuda_total_memory_bytes()
+        if total_mem >= 22 * (1024**3):
+            return not (int(microbatch) <= 16)
+        return not (total_mem >= 15 * (1024**3) and int(microbatch) <= 8)
     if device != "mps":
         return True
     import torch
