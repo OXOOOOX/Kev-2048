@@ -2,12 +2,15 @@
 
 from pathlib import Path
 import argparse
+import hashlib
+import json
+import tempfile
 import unittest
 
 try:
-    from play_models import ModelLibrary, candidate_models, lora_candidate_models
+    from play_models import ModelLibrary, candidate_models, lora_candidate_models, teacher_setup
 except ModuleNotFoundError:  # Running unittest from the repository root.
-    from workbench.play_models import ModelLibrary, candidate_models, lora_candidate_models
+    from workbench.play_models import ModelLibrary, candidate_models, lora_candidate_models, teacher_setup
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,6 +147,85 @@ class PlayModelCatalogTests(unittest.TestCase):
         library.lora_heads["rl-grpo-iter4"] = object()
         advertised = library._public_models({}, library.teacher_spec, library._evaluations, lora_candidates={})
         self.assertIn("rl-grpo-iter4", {item["id"] for item in advertised})
+
+    def test_teacher_setup_verifies_plan_lock_manifest_and_library_without_source_pin(self):
+        if (RUNS / "preparation-20261123" / "calibration.json").is_file():
+            spec = teacher_setup(RUNS, None)
+            self.assertIsNotNone(spec)
+            folder, depth = spec
+            self.assertEqual(depth, 3)
+            self.assertTrue(folder.is_dir())
+            if (ROOT / "assets" / "qwen-base").is_dir():
+                args = argparse.Namespace(
+                    base=ROOT / "assets" / "qwen-base",
+                    checkpoint=ROOT / "assets" / "official-kev",
+                    device="cpu",
+                    teacher_preparation=None,
+                )
+                library = ModelLibrary(args, RUNS)
+                teacher = next(item for item in library.models if item["id"] == "teacher")
+                self.assertEqual(teacher["kind"], "teacher")
+                self.assertEqual(teacher["name"], "搜索老师 · 深度 3")
+                self.assertEqual(teacher["evaluation"]["latest"]["games"], 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            teacher_dir = root / "teacher-build"
+            teacher_dir.mkdir()
+            dll_path = teacher_dir / "teacher.dll"
+            dll_bytes = b"dummy-teacher-binary"
+            dll_path.write_bytes(dll_bytes)
+            dll_sha = hashlib.sha256(dll_bytes).hexdigest()
+
+            manifest_path = teacher_dir / "manifest.json"
+            manifest_bytes = json.dumps({"library": "teacher.dll", "library_sha256": dll_sha}).encode("utf-8")
+            manifest_path.write_bytes(manifest_bytes)
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+
+            tmp_runs = root / "runs"
+            prep_dir = tmp_runs / "preparation-test"
+            prep_dir.mkdir(parents=True)
+            plan_path = prep_dir / "plan.json"
+            plan_data = {
+                "teacher_dir": str(teacher_dir),
+                "teacher_manifest_sha256": manifest_sha,
+                "teacher_games": 10,
+                "teacher_required_successes": 10,
+                "implementation_sha256": {"teacher.py": "0" * 64},
+            }
+            plan_bytes = json.dumps(plan_data).encode("utf-8")
+            plan_path.write_bytes(plan_bytes)
+            plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+
+            lock_path = prep_dir / "plan-lock.json"
+            lock_path.write_text(json.dumps({"plan_sha256": plan_sha}), encoding="utf-8")
+
+            calibration_path = prep_dir / "calibration.json"
+            calibration_data = {
+                "passed": True,
+                "selected_depth": 3,
+                "teacher_manifest_sha256": manifest_sha,
+                "depths": [{"depth": 3, "passed": True, "completed": 10, "successes": 10}],
+            }
+            calibration_path.write_text(json.dumps(calibration_data), encoding="utf-8")
+
+            self.assertEqual(teacher_setup(tmp_runs, None), (teacher_dir, 3))
+
+            # Modifying the teacher library invalidates discovery.
+            dll_path.write_bytes(b"tampered-teacher-binary")
+            self.assertIsNone(teacher_setup(tmp_runs, None))
+            dll_path.write_bytes(dll_bytes)
+            self.assertEqual(teacher_setup(tmp_runs, None), (teacher_dir, 3))
+
+            # Modifying the teacher manifest invalidates discovery.
+            manifest_path.write_bytes(manifest_bytes + b" ")
+            self.assertIsNone(teacher_setup(tmp_runs, None))
+            manifest_path.write_bytes(manifest_bytes)
+            self.assertEqual(teacher_setup(tmp_runs, None), (teacher_dir, 3))
+
+            # Modifying plan.json so it no longer matches plan-lock.json invalidates discovery.
+            plan_path.write_bytes(plan_bytes + b" ")
+            self.assertIsNone(teacher_setup(tmp_runs, None))
 
 
 if __name__ == "__main__":

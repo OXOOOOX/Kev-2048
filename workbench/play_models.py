@@ -21,7 +21,7 @@ from kev2048_release.assets import BASE_DIGEST, BASE_WEIGHT_CANDIDATES, FILES, O
 from kev2048_release.data import digest
 from kev2048_release import device as device_mod
 from kev2048_release.game import legal, nested
-from kev2048_release.artifacts import identity, load_plan
+from kev2048_release.artifacts import identity, load_plan_seeds
 from kev2048_release.teacher import library_info
 from kev2048_release.head_capacity.canonical_d4 import DIRECTIONS, canonicalize_board_bl, inverse_action
 
@@ -767,17 +767,26 @@ def lora_candidate_models(runs):
     return candidates
 
 
+def _load_teacher_plan(out):
+    """Verify a preparation plan lock and its teacher build manifest for workbench playback."""
+
+    plan = load_plan_seeds(out)
+    if digest(Path(plan["teacher_dir"]) / "manifest.json") != plan["teacher_manifest_sha256"]:
+        raise ValueError("Teacher build changed")
+    return plan
+
+
 def _teacher_descriptor(runs, teacher_spec):
     if not teacher_spec:
         return None
     folder, depth = teacher_spec
-    try:
-        for calibration in sorted(Path(runs).glob("*/calibration.json"), reverse=True):
-            plan = load_plan(calibration.parent)
+    for calibration in sorted(Path(runs).glob("*/calibration.json"), reverse=True):
+        try:
+            plan = _load_teacher_plan(calibration.parent)
             if Path(plan.get("teacher_dir", "")).resolve() == Path(folder).resolve():
                 return {"path": str(calibration), "sourceId": "teacher", "depth": depth}
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-        pass
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
     return {"sourceId": "teacher", "depth": depth}
 
 
@@ -818,7 +827,7 @@ def teacher_setup(runs, preparation):
              sorted(Path(runs).glob("*/calibration.json"), reverse=True))
     for path in paths:
         try:
-            plan = load_plan(path.parent)
+            plan = _load_teacher_plan(path.parent)
             report = read_json(path)
             depth = report.get("selected_depth")
             if (report.get("passed") is not True or depth not in (3, 4, 5)
@@ -826,9 +835,10 @@ def teacher_setup(runs, preparation):
                 continue
             gate = next((item for item in report["depths"] if item.get("depth") == depth), {})
             folder = Path(plan["teacher_dir"])
+            lib_path, expected_sha = library_info(folder)
             if (gate.get("passed") is True and gate.get("completed") == plan["teacher_games"]
                     and gate.get("successes", 0) >= plan["teacher_required_successes"]
-                    and library_info(folder)[0].is_file()):
+                    and lib_path.is_file() and digest(lib_path) == expected_sha):
                 return folder, depth
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             continue

@@ -54,6 +54,14 @@ function createBroadcastAudio(get) {
     status.hidden = !status.textContent;
   }
 
+  function holdGain(param, now) {
+    if (typeof param.cancelAndHoldAtTime === 'function') param.cancelAndHoldAtTime(now);
+    else {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+    }
+  }
+
   function prepare() {
     if (context) return;
     context = new Audio();
@@ -61,6 +69,7 @@ function createBroadcastAudio(get) {
     speakers = context.createGain();
     speakers.gain.value = 0;
     musicGain = context.createGain();
+    musicGain.gain.value = 0;
     duck = context.createGain();
     fxGain = context.createGain();
     musicGain.connect(duck).connect(mix);
@@ -83,8 +92,14 @@ function createBroadcastAudio(get) {
       loop = context.createBufferSource();
       loop.buffer = buffer;
       loop.loop = true;
+      loop.loopStart = 0;
+      loop.loopEnd = buffer.duration;
       loop.connect(musicGain);
-      loop.start();
+      const now = context.currentTime;
+      holdGain(musicGain.gain, now);
+      musicGain.gain.setValueAtTime(0, now);
+      loop.start(now);
+      musicGain.gain.setTargetAtTime(musicOn ? .55 : 0, now, .12);
     } catch { loop = null; musicFailed = true; }
     finally { loadingMusic = false; render(); }
   }
@@ -111,9 +126,9 @@ function createBroadcastAudio(get) {
     if (tap) lastTap = now;
     else {
       quietUntil = now + duration;
-      duck.gain.cancelScheduledValues(now);
-      duck.gain.setTargetAtTime(.55, now, .018);
-      duck.gain.setTargetAtTime(1, quietUntil, .09);
+      holdGain(duck.gain, now);
+      duck.gain.setTargetAtTime(.68, now, .045);
+      duck.gain.setTargetAtTime(1, quietUntil, .22);
     }
     const voice = context.createBufferSource();
     voice.buffer = bank;
@@ -130,15 +145,15 @@ function createBroadcastAudio(get) {
       if (context) {
         const now = context.currentTime;
         // Only the projection window drives speakers. Both record buttons use the same mix.
-        speakers.gain.value = audience ? 1 : 0;
-        musicGain.gain.setTargetAtTime(musicOn ? .55 : 0, now, .015);
+        speakers.gain.setTargetAtTime(audience ? 1 : 0, now, .015);
+        musicGain.gain.setTargetAtTime(loop && musicOn ? .55 : 0, now, .08);
         fxGain.gain.setTargetAtTime(fxOn ? .82 : 0, now, .008);
         if (!active || !fxOn) {
           pending = null;
           for (const voice of voices) voice.stop();
           quietUntil = 0;
-          duck.gain.cancelScheduledValues(now);
-          duck.gain.setTargetAtTime(1, now, .02);
+          holdGain(duck.gain, now);
+          duck.gain.setTargetAtTime(1, now, .04);
         }
         if (capture || (audience && (musicOn || fxOn))) {
           if (context.state !== 'running') context.resume().catch(render);
